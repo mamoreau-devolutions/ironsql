@@ -57,11 +57,56 @@ pub enum SspiPackage {
     Ntlm,
 }
 
+/// Security library that runs the SSPI exchange, chosen for each connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SspiBackend {
+    /// The system library when no user name is given (to log in as the current user) and the platform has one,
+    /// `sspi-rs` otherwise.
+    #[default]
+    Auto,
+    /// `sspi-rs`: portable, needs a user name and password.
+    Portable,
+    /// The operating system's security library: SSPI on Windows. Not available elsewhere yet (GSSAPI).
+    System,
+}
+
+impl SspiBackend {
+    /// `true` when this platform has a system security library.
+    pub const fn system_available() -> bool {
+        cfg!(windows)
+    }
+
+    /// The backend `Auto` stands for with these credentials.
+    pub fn resolve(self, credentials: &SspiCredentials) -> Self {
+        match self {
+            Self::Auto if credentials.username.is_empty() && Self::system_available() => Self::System,
+            Self::Auto => Self::Portable,
+            other => other,
+        }
+    }
+}
+
+impl FromStr for SspiBackend {
+    type Err = ConnectorError;
+
+    fn from_str(s: &str) -> ConnectorResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sspi-rs" | "sspirs" | "portable" | "rust" => Ok(Self::Portable),
+            "system" | "native" | "windows" | "sspi" | "gssapi" => Ok(Self::System),
+            other => Err(ConnectorError::config(format!("unknown SSPI library `{other}`"))),
+        }
+    }
+}
+
 /// Credentials used to authenticate through SSPI.
 #[derive(Clone, Default)]
 pub struct SspiCredentials {
     pub package: SspiPackage,
-    /// User name, as `user`, `DOMAIN\user` or `user@REALM`.
+    /// Security library: `sspi-rs` or the system's.
+    pub backend: SspiBackend,
+    /// User name, as `user`, `DOMAIN\user` or `user@REALM`. With the system library, leave it empty to log in as
+    /// the current user.
     pub username: String,
     pub password: String,
     /// NetBIOS domain name, when not part of `username`.
@@ -78,6 +123,7 @@ impl fmt::Debug for SspiCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SspiCredentials")
             .field("package", &self.package)
+            .field("backend", &self.backend)
             .field("username", &self.username)
             .field("password", &"***")
             .field("domain", &self.domain)
@@ -94,7 +140,7 @@ impl fmt::Debug for SspiCredentials {
 pub enum Credentials {
     /// SQL Server authentication (login and password stored by SQL Server).
     SqlServer { username: String, password: String },
-    /// Windows authentication through SSPI (NTLM, Kerberos or Negotiate), implemented by `sspi-rs`.
+    /// Windows authentication through SSPI (NTLM, Kerberos or Negotiate), with `sspi-rs` or the system library.
     Sspi(SspiCredentials),
     /// A Microsoft Entra ID (Azure AD) access token acquired beforehand.
     AccessToken(String),
@@ -239,7 +285,7 @@ impl Config {
     /// Recognized keys (case-insensitive): `Server`/`Data Source`/`Address`/`Addr`/`Network Address`,
     /// `Database`/`Initial Catalog`, `User Id`/`UID`/`User`, `Password`/`PWD`,
     /// `Integrated Security`/`Trusted_Connection`, `Authentication`, `Domain`, `KDC`, `Server SPN`,
-    /// `Channel Binding`, `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
+    /// `Channel Binding`, `SSPI Library` (`auto`, `sspi-rs`, `system`), `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
     /// `Application Name`/`App`, `Workstation ID`/`WSID`, `Current Language`/`Language`, `Packet Size`,
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`.
     /// Unknown keys are ignored.
@@ -253,6 +299,7 @@ impl Config {
         let mut kdc_url = None;
         let mut spn = None;
         let mut channel_binding = false;
+        let mut backend = SspiBackend::default();
         let mut access_token = None;
 
         for (key, value) in parse_pairs(s)? {
@@ -272,6 +319,7 @@ impl Config {
                 "kdc" | "kdcurl" => kdc_url = Some(value),
                 "serverspn" | "spn" => spn = Some(value),
                 "channelbinding" => channel_binding = parse_bool(&key, &value, false)?,
+                "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
                 "encrypt" => config.encryption = value.parse()?,
                 "trustservercertificate" => config.trust_server_certificate = parse_bool(&key, &value, false)?,
                 "hostnameincertificate" => config.host_name_in_certificate = Some(value),
@@ -320,6 +368,7 @@ impl Config {
         } else if integrated || package.is_some() {
             Credentials::Sspi(SspiCredentials {
                 package: package.unwrap_or_default(),
+                backend,
                 username: username.unwrap_or_default(),
                 password: password.unwrap_or_default(),
                 domain,
@@ -515,5 +564,38 @@ mod tests {
     #[test]
     fn reject_bad_encrypt() {
         assert!(Config::from_connection_string("Server=x;Encrypt=maybe").is_err());
+    }
+
+    #[test]
+    fn sspi_library_selection() {
+        let config = Config::from_connection_string(
+            "Server=db;User Id=EXAMPLE\\bob;Password=x;Authentication=Ntlm;SSPI Library=system",
+        )
+        .unwrap();
+        let Credentials::Sspi(sspi) = &config.credentials else {
+            panic!("expected SSPI credentials");
+        };
+        assert_eq!(sspi.backend, SspiBackend::System);
+        assert_eq!(sspi.backend.resolve(sspi), SspiBackend::System);
+
+        let config = Config::from_connection_string("Server=db;Integrated Security=SSPI").unwrap();
+        let Credentials::Sspi(sspi) = &config.credentials else {
+            panic!("expected SSPI credentials");
+        };
+        assert_eq!(sspi.backend, SspiBackend::Auto);
+        let expected = if SspiBackend::system_available() {
+            SspiBackend::System
+        } else {
+            SspiBackend::Portable
+        };
+        assert_eq!(sspi.backend.resolve(sspi), expected);
+
+        let with_user = SspiCredentials {
+            username: String::from("bob@EXAMPLE.COM"),
+            ..SspiCredentials::default()
+        };
+        assert_eq!(SspiBackend::Auto.resolve(&with_user), SspiBackend::Portable);
+        assert_eq!("sspi-rs".parse::<SspiBackend>().unwrap(), SspiBackend::Portable);
+        assert!("openssl".parse::<SspiBackend>().is_err());
     }
 }

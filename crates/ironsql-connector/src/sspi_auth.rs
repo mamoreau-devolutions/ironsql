@@ -1,4 +1,6 @@
-//! Integrated (Windows) authentication through `sspi-rs`.
+//! Integrated (Windows) authentication through `sspi-rs` or the system security library.
+//!
+//! The library is chosen for each connection with [`SspiBackend`](crate::SspiBackend).
 //!
 //! The SSPI exchange is carried in TDS messages: the first token goes in the LOGIN7 `SSPI` field, the server
 //! answers with an SSPI token (0xED), and the client continues with SSPI messages (packet type 0x11) until
@@ -18,7 +20,7 @@ use sspi::{
     Sspi, SspiImpl, Username,
 };
 
-use crate::config::{SspiCredentials, SspiPackage};
+use crate::config::{SspiBackend, SspiCredentials, SspiPackage};
 use crate::{ConnectorError, ConnectorResult};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +44,8 @@ enum Provider {
     Ntlm(Box<Context<Ntlm>>),
     Kerberos(Box<Context<Kerberos>>),
     Negotiate(Box<Context<Negotiate>>),
+    #[cfg(windows)]
+    System(Box<crate::system_sspi::SystemContext>),
 }
 
 /// Client side of an SSPI security context exchange.
@@ -58,6 +62,8 @@ impl core::fmt::Debug for SspiSession {
         let package = match self.provider {
             Provider::Ntlm(_) => "NTLM",
             Provider::Kerberos(_) => "Kerberos",
+            #[cfg(windows)]
+            Provider::System(_) => "system",
             Provider::Negotiate(_) => "Negotiate",
         };
         f.debug_struct("SspiSession")
@@ -76,6 +82,17 @@ impl SspiSession {
         client_computer_name: &str,
         network: Arc<dyn NetworkClient>,
     ) -> ConnectorResult<Self> {
+        let backend = credentials.backend.resolve(credentials);
+        tracing::debug!(?backend, package = ?credentials.package, %target, "starting SSPI");
+        if backend == SspiBackend::System {
+            return Self::new_system(credentials, target, network);
+        }
+        if credentials.username.is_empty() {
+            return Err(ConnectorError::config(
+                "sspi-rs needs a user name and password; the system security library can use the current user",
+            ));
+        }
+
         let username = parse_username(&credentials.username, credentials.domain.as_deref())?;
         let identity = AuthIdentity {
             username,
@@ -140,6 +157,29 @@ impl SspiSession {
         })
     }
 
+    #[cfg(windows)]
+    fn new_system(
+        credentials: &SspiCredentials,
+        target: String,
+        network: Arc<dyn NetworkClient>,
+    ) -> ConnectorResult<Self> {
+        let context = crate::system_sspi::SystemContext::new(credentials, &target)?;
+        Ok(Self {
+            provider: Provider::System(Box::new(context)),
+            target,
+            channel_bindings: None,
+            network,
+            complete: false,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn new_system(_: &SspiCredentials, _: String, _: Arc<dyn NetworkClient>) -> ConnectorResult<Self> {
+        Err(ConnectorError::config(
+            "no system security library on this platform (GSSAPI is not supported yet): use sspi-rs",
+        ))
+    }
+
     /// Sets the TLS channel binding (`tls-server-end-point` certificate hash) for Extended Protection.
     pub fn set_channel_binding(&mut self, certificate_hash: &[u8]) {
         self.channel_bindings = Some(sec_channel_bindings(b"tls-server-end-point:", certificate_hash));
@@ -159,6 +199,16 @@ impl SspiSession {
             Provider::Ntlm(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
             Provider::Kerberos(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
             Provider::Negotiate(ctx) => isc(ctx, &self.target, server_token, cb, network.as_ref())?,
+            #[cfg(windows)]
+            Provider::System(ctx) => {
+                let (token, complete) = ctx.step(server_token, cb)?;
+                let status = if complete {
+                    SecurityStatus::Ok
+                } else {
+                    SecurityStatus::ContinueNeeded
+                };
+                (status, token)
+            }
         };
 
         tracing::debug!(?status, token_len = token.len(), "SSPI InitializeSecurityContext");

@@ -41,8 +41,13 @@ Wire formats of [MS-TDS], section 2:
 Encryption negotiation follows the table of [MS-TDS] 2.2.6.5: `Strict` (TDS 8.0, TLS before PRELOGIN),
 `Full`, `LoginOnly` (only LOGIN7 is encrypted) and `None`.
 
-SSPI authentication uses sspi-rs (`Ntlm`, `Kerberos`, `Negotiate`). The first token is carried in LOGIN7,
-continuation tokens in SSPI (0x11) messages. Kerberos may need the KDC: `KdcClient` talks to it with blocking
+SSPI authentication (`Ntlm`, `Kerberos`, `Negotiate`) runs on a security library chosen per connection with
+`SspiCredentials::backend`: sspi-rs, or the system library (`system_sspi`, Windows SSPI through `windows-sys`;
+a GSSAPI backend would slot in there on other platforms). `Auto` picks the system library when no user name is
+given. The Windows backend shares one credentials handle between the contexts of an identity: acquiring explicit
+credentials while another context of the same user is between rounds makes that context fail. The first token
+is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final server token that needs no answer
+(Kerberos AP-REP, SPNEGO accept-completed) is followed by LOGINACK without anything from the client. Kerberos may need the KDC: `KdcClient` talks to it with blocking
 `std::net` I/O, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`).
 
 ## ironsql-tls

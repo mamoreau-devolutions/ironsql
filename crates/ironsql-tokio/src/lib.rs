@@ -14,7 +14,7 @@ pub use client::Client;
 pub use error::{Error, Result};
 pub use ironsql_connector::{
     ApplicationIntent, Config, ConnectionResult, Credentials, EncryptionMode, Features, NegotiatedEncryption,
-    SspiCredentials, SspiPackage,
+    SspiBackend, SspiCredentials, SspiPackage,
 };
 pub use ironsql_pdu::rpc::{ParamStatus, ParamValue, ProcId, RpcCall, RpcParam, RpcProc};
 pub use ironsql_pdu::tm::IsolationLevel;

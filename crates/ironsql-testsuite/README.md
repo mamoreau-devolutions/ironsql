@@ -15,6 +15,8 @@ Environment variables:
 - `IRONSQL_TEST_PASSWORD`: password (default: the `sa` password in `testsuite/docker-compose.yml`)
 - `IRONSQL_TEST_AUTH`: `sql` (default), `ntlm`, `kerberos` or `negotiate`
 - `IRONSQL_TEST_SPN`: service principal name for Kerberos (default: `MSSQLSvc/host:port`)
+- `IRONSQL_TEST_SSPI_LIBRARY`: `auto` (default), `sspi-rs` or `system` (Windows SSPI); the
+  `integrated_authentication` test runs both libraries regardless
 - `IRONSQL_TEST_KDC`: KDC URL such as `tcp://dc.example.com:88` (default: discovered through DNS)
 - `IRONSQL_TEST_STRICT`: run the TDS 8.0 strict encryption test (SQL Server 2022 Linux containers do not
   support it; the 2025 image and SQL Server 2022 on Windows do)

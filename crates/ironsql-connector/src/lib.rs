@@ -4,8 +4,12 @@ pub mod config;
 pub mod connector;
 mod error;
 pub mod sspi_auth;
+#[cfg(windows)]
+mod system_sspi;
 
-pub use config::{ApplicationIntent, Config, Credentials, EncryptionMode, Features, SspiCredentials, SspiPackage};
+pub use config::{
+    ApplicationIntent, Config, Credentials, EncryptionMode, Features, SspiBackend, SspiCredentials, SspiPackage,
+};
 pub use connector::{ClientConnector, ConnectionResult, NegotiatedEncryption, OutgoingMessage, Step};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironsql_pdu as pdu;

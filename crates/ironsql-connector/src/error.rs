@@ -18,6 +18,8 @@ pub enum ConnectorError {
     Login(ServerMessage),
     /// The SSPI provider (NTLM, Kerberos, Negotiate) failed.
     Sspi(sspi::Error),
+    /// A function of the system security library failed with this status (`SEC_E_*` on Windows).
+    SystemSspi { function: &'static str, status: i32 },
     /// Client and server could not agree on encryption.
     Encryption(&'static str),
     /// The configuration is invalid.
@@ -45,6 +47,12 @@ impl fmt::Display for ConnectorError {
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Login(msg) => write!(f, "login failed: {msg}"),
             Self::Sspi(e) => write!(f, "SSPI error: {e}"),
+            Self::SystemSspi { function, status } => {
+                // The OS error text of SSPI statuses comes from the system message table.
+                let text = std::io::Error::from_raw_os_error(*status).to_string();
+                let text = text.split(" (os error").next().unwrap_or(&text);
+                write!(f, "{function} failed with 0x{status:08X}: {text}")
+            }
             Self::Encryption(reason) => write!(f, "encryption negotiation failed: {reason}"),
             Self::Config(reason) => write!(f, "invalid configuration: {reason}"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),

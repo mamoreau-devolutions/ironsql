@@ -20,6 +20,14 @@ ironsql-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false } # public
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_Rpc",
+] }
+
 [dev-dependencies]
 expect-test.workspace = true
 

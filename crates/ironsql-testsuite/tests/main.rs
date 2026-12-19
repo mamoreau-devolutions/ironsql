@@ -11,8 +11,8 @@ use ironsql_tokio::pdu::rpc::ProcId;
 use ironsql_tokio::pdu::types::DataType;
 use ironsql_tokio::{
     Client, Config, Credentials, Date, DateTime2, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SqlValue, SspiCredentials, SspiPackage,
-    TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
+    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SqlValue, SspiBackend, SspiCredentials,
+    SspiPackage, TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
 };
 
 const DEFAULT_PASSWORD: &str = "IronSql!Passw0rd";
@@ -53,6 +53,10 @@ fn sspi_package() -> Option<SspiPackage> {
     }
 }
 
+fn sspi_backend() -> SspiBackend {
+    env("IRONSQL_TEST_SSPI_LIBRARY").map_or(SspiBackend::Auto, |v| v.parse().unwrap())
+}
+
 fn credentials() -> Credentials {
     match sspi_package() {
         None => Credentials::SqlServer {
@@ -61,6 +65,7 @@ fn credentials() -> Credentials {
         },
         Some(package) => Credentials::Sspi(SspiCredentials {
             package,
+            backend: sspi_backend(),
             username: username(),
             password: password(),
             domain: None,
@@ -82,6 +87,9 @@ fn credentials_connection_string() -> String {
         }
         if let Some(kdc) = env("IRONSQL_TEST_KDC") {
             out.push_str(&format!(";KDC={kdc}"));
+        }
+        if let Some(library) = env("IRONSQL_TEST_SSPI_LIBRARY") {
+            out.push_str(&format!(";SSPI Library={library}"));
         }
     }
     out
@@ -763,13 +771,21 @@ async fn integrated_authentication() {
         eprintln!("IRONSQL_TEST_AUTH does not select Windows authentication: skipping");
         return;
     };
-    for (encryption, channel_binding) in [
-        (EncryptionMode::On, false),
-        (EncryptionMode::On, true),
-        (EncryptionMode::Off, false),
-    ] {
+    // Both libraries in one process: the library is chosen for each connection.
+    let mut backends = vec![SspiBackend::Portable];
+    if SspiBackend::system_available() {
+        backends.push(SspiBackend::System);
+    }
+    for (backend, encryption, channel_binding) in backends.into_iter().flat_map(|backend| {
+        [
+            (backend, EncryptionMode::On, false),
+            (backend, EncryptionMode::On, true),
+            (backend, EncryptionMode::Off, false),
+        ]
+    }) {
         let Some(mut config) = config(encryption) else { return };
         if let Credentials::Sspi(sspi) = &mut config.credentials {
+            sspi.backend = backend;
             sspi.channel_binding = channel_binding;
         }
         let mut client = Client::connect(config).await.unwrap();
@@ -791,7 +807,7 @@ async fn integrated_authentication() {
             SspiPackage::Negotiate => assert!(matches!(scheme, "NTLM" | "KERBEROS"), "{scheme}"),
         }
         eprintln!(
-            "{encryption:?} channel_binding={channel_binding}: {scheme} as {}",
+            "{backend:?} {encryption:?} channel_binding={channel_binding}: {scheme} as {}",
             row.get::<&str>(1).unwrap()
         );
     }

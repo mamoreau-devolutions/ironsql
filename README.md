@@ -12,8 +12,10 @@ sans-I/O, and the I/O layer is a thin driver on top.
 - **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
   validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`
 - **TLS backends**: [rustls] with the `aws-lc-rs` provider (default, no `ring`) or `native-tls` (SChannel on Windows)
-- **Authentication**: SQL Server logins, Windows authentication through [sspi-rs] (NTLM, Kerberos,
-  Negotiate, with an optional TLS channel binding), Microsoft Entra ID access tokens and token callbacks
+- **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional
+  TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
+  for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
+  also log in as the current user), with `SSPI Library=sspi-rs|system|auto`
 - **Queries**: SQL batches, parameterized queries (`sp_executesql`), multiple result sets, streaming rows,
   info/error messages, stored procedures with output parameters and return status, table-valued parameters
 - **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
@@ -91,7 +93,8 @@ See [the testsuite README](crates/ironsql-testsuite/README.md).
 ## Known limitations
 
 - MARS ([MC-SMP]) and Always Encrypted (column encryption) are not implemented.
-- Integrated authentication needs explicit credentials: sspi-rs does not use the logged-on Windows session.
+- Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
+  supported yet, so elsewhere sspi-rs with explicit credentials is used.
 - Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
 
 ## License
