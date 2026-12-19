@@ -10,7 +10,7 @@ cd fuzz
 cargo +nightly fuzz run token_stream -- -max_total_time=300
 ```
 
-Targets: `pdu_decode`, `token_stream`, `type_value`, `round_trip`, `connector`.
+Targets: `pdu_decode`, `token_stream`, `type_value`, `round_trip`, `connector`, `smp_session`.
 
 `corpus/` holds seeds recorded from SQL Server with
 `cargo test -p ironsql-testsuite --test record_corpus -- --ignored` (see that file). cargo-fuzz adds the inputs it

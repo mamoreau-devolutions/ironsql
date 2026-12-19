@@ -1,11 +1,13 @@
 #![doc = include_str!("../README.md")]
 
+use ironsql_connector::mars::{SmpSession, SmpState};
 use ironsql_connector::{ClientConnector, Config, Credentials, EncryptionMode, Step};
 use ironsql_core::{Decode, ReadCursor, WriteBuf, encode_vec};
 use ironsql_pdu::TdsVersion;
 use ironsql_pdu::login7::Login7;
 use ironsql_pdu::packet::PacketHeader;
 use ironsql_pdu::prelogin::PreLogin;
+use ironsql_pdu::smp::{SmpHeader, SmpKind};
 use ironsql_pdu::token::TokenDecoder;
 use ironsql_pdu::types::{Collation, TypeInfo, decode_value, decode_value_no_textptr, encode_value};
 
@@ -21,6 +23,54 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = Login7::decode(&mut ReadCursor::new(data));
     let _ = TypeInfo::decode(&mut ReadCursor::new(data));
     let _ = Collation::decode(&mut ReadCursor::new(data));
+    let _ = SmpHeader::decode(&mut ReadCursor::new(data));
+}
+
+/// Drives a MARS session: each operation byte is followed by its input. Operations: receive an SMP header
+/// (forced onto the session), send DATA, consume a received packet, close.
+pub fn smp_session(data: &[u8]) {
+    let (mut session, syn) = SmpSession::open(7);
+    assert_eq!(syn.kind, SmpKind::Syn);
+
+    let mut cursor = ReadCursor::new(data);
+    for _ in 0..MAX_ITEMS {
+        let Ok(op) = cursor.read_u8() else {
+            return;
+        };
+        match op % 4 {
+            0 => {
+                let Ok(mut header) = SmpHeader::decode(&mut cursor) else {
+                    return;
+                };
+                header.session = session.id();
+                if session.receive(&header).is_err() {
+                    // The connection is closed on protocol errors.
+                    return;
+                }
+            }
+            1 => {
+                let can_send = session.can_send();
+                let sent = session.data(usize::from(op));
+                assert_eq!(
+                    sent.is_ok(),
+                    can_send,
+                    "DATA must be sent exactly when the window allows it"
+                );
+                if let Ok(header) = sent {
+                    assert_eq!(header.data_len(), usize::from(op));
+                }
+            }
+            2 => {
+                if let Some(ack) = session.consumed() {
+                    assert_eq!(ack.kind, SmpKind::Ack);
+                }
+            }
+            _ => {
+                let was_closed = matches!(session.state(), SmpState::FinSent | SmpState::Closed);
+                assert_eq!(session.close().is_none(), was_closed, "FIN must be sent once");
+            }
+        }
+    }
 }
 
 /// The TDS versions a token stream can be decoded with.

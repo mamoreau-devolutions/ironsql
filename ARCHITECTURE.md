@@ -41,6 +41,11 @@ Wire formats of [MS-TDS], section 2:
 Encryption negotiation follows the table of [MS-TDS] 2.2.6.5: `Strict` (TDS 8.0, TLS before PRELOGIN),
 `Full`, `LoginOnly` (only LOGIN7 is encrypted) and `None`.
 
+`mars::SmpSession` is the sans-I/O state of a MARS session ([MC-SMP] 3.1): it numbers DATA packets, enforces
+both windows, validates received headers and decides when to acknowledge (after more than two packets read
+without telling the peer). With MARS, PRELOGIN asks for it and SMP starts once the login completes: LOGIN7 and
+its response stay outside SMP (SQL Server drops a LOGIN7 sent in a session).
+
 SSPI authentication (`Ntlm`, `Kerberos`, `Negotiate`) runs on a security library chosen per connection with
 `SspiCredentials::backend`: sspi-rs, or the system library (`system_sspi`, Windows SSPI through `windows-sys`;
 a GSSAPI backend would slot in there on other platforms). `Auto` picks the system library when no user name is
@@ -75,6 +80,11 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   whose `@handle` output parameter is captured from the RETURNVALUE token (and hidden from the caller); later
   runs are `sp_execute` with that handle. Changed parameter types prepare again; a connection reset forgets
   the handles, which the server releases.
+- MARS: after the login, the transport (TLS or not) moves under `mars::Mux`. A reader task dispatches received
+  SMP packets to per-session queues; sessions queue their packets to a writer task, which flushes the transport
+  once its queue is empty. Each session is an `SmpStream` (`AsyncRead`/`AsyncWrite`) under its own `PacketIo`, so
+  each `Client` session keeps the ordinary TDS framing; a full send window parks the writer until an ACK or DATA
+  widens it. Sessions share the transaction descriptor. The connection lives while any session or handle does.
 - SPNs: for SSPI logins without an explicit SPN, the driver resolves the canonical host name
   (`getaddrinfo` with `AI_CANONNAME`) and hands it to the connector, which stays free of I/O.
 

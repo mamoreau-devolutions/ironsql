@@ -119,6 +119,12 @@ async fn connect() -> Option<Client> {
     Some(Client::connect(config).await.unwrap())
 }
 
+async fn connect_mars(encryption: EncryptionMode) -> Option<Client> {
+    let mut config = config(encryption)?;
+    config.mars = true;
+    Some(Client::connect(config).await.unwrap())
+}
+
 macro_rules! client_or_skip {
     () => {
         match connect().await {
@@ -1015,4 +1021,127 @@ async fn prepared_statements() {
     assert_eq!(value(rows), 10);
     assert!(second.is_prepared(&statement));
     assert!(!client.is_prepared(&statement));
+}
+
+async fn scalar<T: for<'a> ironsql_tokio::FromSql<'a>>(client: &mut Client, sql: &str) -> T {
+    let row = client.query(sql, &[]).await.unwrap().into_row().await.unwrap().unwrap();
+    row.get::<T>(0).unwrap()
+}
+
+#[tokio::test]
+async fn mars_sessions() {
+    let mut modes = vec![EncryptionMode::On, EncryptionMode::Off];
+    if env("IRONSQL_TEST_STRICT").is_some() {
+        modes.push(EncryptionMode::Strict);
+    }
+    for encryption in modes {
+        let Some(mut first) = connect_mars(encryption).await else {
+            return;
+        };
+        assert!(first.is_mars());
+        assert_eq!(
+            first.is_encrypted(),
+            encryption != EncryptionMode::Off,
+            "{encryption:?}"
+        );
+        let mut second = first.new_session().unwrap();
+
+        // One server process: temporary tables are shared.
+        let spid: i16 = scalar(&mut first, "SELECT @@SPID").await;
+        assert_eq!(scalar::<i16>(&mut second, "SELECT @@SPID").await, spid);
+        first.execute("CREATE TABLE #mars (n int)", &[]).await.unwrap();
+
+        // A large result is read in part on the first session while the second runs its own requests: the
+        // server keeps the first one suspended (flow control) until it is read again.
+        let mut stream = first
+            .query(
+                "SELECT TOP 20000 a.object_id, REPLICATE(N'x', 100) AS pad
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+                &[],
+            )
+            .await
+            .unwrap();
+        let mut rows = 0;
+        while rows < 10 {
+            if let QueryItem::Row(_) = stream.try_next().await.unwrap().unwrap() {
+                rows += 1;
+            }
+        }
+        for n in 0..5 {
+            if encryption == EncryptionMode::Strict {
+                // SQL Server 2022 RTM rejects RPC requests over TDS 8.0 (so does ODBC Driver 18 there).
+                second
+                    .execute(&format!("INSERT INTO #mars VALUES ({n})"), &[])
+                    .await
+                    .unwrap();
+            } else {
+                second.execute("INSERT INTO #mars VALUES (@P1)", &[&n]).await.unwrap();
+            }
+        }
+        assert_eq!(scalar::<i32>(&mut second, "SELECT COUNT(*) FROM #mars").await, 5);
+        while let Some(item) = stream.try_next().await.unwrap() {
+            if let QueryItem::Row(_) = item {
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 20000);
+
+        // The transaction is shared by the sessions.
+        first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+        assert!(second.in_transaction());
+        second.execute("INSERT INTO #mars VALUES (100)", &[]).await.unwrap();
+        first.rollback().await.unwrap();
+        assert!(!second.in_transaction());
+        assert_eq!(scalar::<i32>(&mut second, "SELECT COUNT(*) FROM #mars").await, 5);
+
+        // A request larger than the send window (bulk load over many packets).
+        let mut bulk = second.bulk_insert("#mars").await.unwrap();
+        for n in 0..20_000 {
+            bulk.send(&[SqlValue::Int(n)]).await.unwrap();
+        }
+        assert_eq!(bulk.finalize().await.unwrap(), 20_000);
+        assert_eq!(scalar::<i32>(&mut first, "SELECT COUNT(*) FROM #mars").await, 20_005);
+
+        // Sessions on concurrent tasks.
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let mut session = first.new_session().unwrap();
+                tokio::spawn(async move {
+                    for j in 0..20 {
+                        let value: i32 = scalar(&mut session, &format!("SELECT {i} * 1000 + {j}")).await;
+                        assert_eq!(value, i * 1000 + j);
+                    }
+                    session.close().await.unwrap();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        // Cancelling a request in one session leaves the others alone.
+        second.set_command_timeout(Some(Duration::from_millis(500)));
+        let error = second
+            .simple_query("WAITFOR DELAY '00:00:10'; SELECT 1")
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Timeout), "{error}");
+        second.set_command_timeout(None);
+        assert_eq!(scalar::<i32>(&mut second, "SELECT 7").await, 7);
+        assert_eq!(scalar::<i32>(&mut first, "SELECT 8").await, 8);
+
+        // Closing a session keeps the connection; so does dropping the first one.
+        second.close().await.unwrap();
+        let mut third = first.new_session().unwrap();
+        drop(first);
+        assert_eq!(scalar::<i16>(&mut third, "SELECT @@SPID").await, spid);
+    }
+
+    // Without MARS there is a single session.
+    let client = client_or_skip!();
+    assert!(!client.is_mars());
+    assert!(matches!(client.new_session(), Err(Error::Usage(_))));
 }

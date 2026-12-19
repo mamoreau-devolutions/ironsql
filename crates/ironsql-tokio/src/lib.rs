@@ -5,6 +5,7 @@ mod bulk;
 mod client;
 mod dns;
 mod error;
+mod mars;
 mod params;
 mod prepared;
 mod row;

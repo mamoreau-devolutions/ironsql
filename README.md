@@ -17,6 +17,9 @@ sans-I/O, and the I/O layer is a thin driver on top.
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
   also log in as the current user), with `SSPI Library=sspi-rs|system|auto`. The default SPN uses the
   server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers
+- **MARS** (Multiple Active Result Sets, [MC-SMP]): with `MultipleActiveResultSets=true`,
+  `Client::new_session` opens more sessions on the connection, each running its own requests concurrently
+  (sharing the server process and the transaction), with SMP flow control
 - **Queries**: SQL batches, parameterized queries (`sp_executesql`), prepared statements (`sp_prepexec`, then
   `sp_execute` by handle), multiple result sets, streaming rows,
   info/error messages, stored procedures with output parameters and return status, table-valued parameters
@@ -99,7 +102,10 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
 
 ## Known limitations
 
-- MARS ([MC-SMP]) and Always Encrypted (column encryption) are not implemented.
+- Always Encrypted (column encryption) is not implemented.
+- SQL Server 2022 RTM (16.0.1000) rejects RPC requests (parameterized queries, stored procedures) over TDS 8.0
+  strict encryption with error 4002; Microsoft's ODBC Driver 18 fails the same way there. Batches work, and
+  SQL Server 2025 accepts both.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
 - Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.

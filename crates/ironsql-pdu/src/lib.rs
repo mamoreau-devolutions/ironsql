@@ -6,6 +6,7 @@ pub mod login7;
 pub mod packet;
 pub mod prelogin;
 pub mod rpc;
+pub mod smp;
 pub mod sql_batch;
 pub mod string;
 pub mod tm;
@@ -13,7 +14,10 @@ pub mod token;
 pub mod tvp;
 pub mod types;
 
-pub use ironsql_core::{DecodeError, DecodeErrorKind, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
+pub use ironsql_core::{
+    Decode, DecodeError, DecodeErrorKind, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf,
+    decode_exact, encode_vec,
+};
 
 /// TDS protocol versions, as sent in LOGIN7 and returned in LOGINACK.
 ///

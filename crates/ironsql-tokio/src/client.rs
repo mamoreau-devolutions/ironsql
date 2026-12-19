@@ -2,6 +2,8 @@
 
 use core::future::Future;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ironsql_connector::config::DEFAULT_PORT;
@@ -16,10 +18,11 @@ use ironsql_pdu::token::{DoneStatus, EnvChange, FedAuthInfo, Token, TokenDecoder
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
+use crate::mars::Mux;
 use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
 use crate::stream::{ExecuteResult, QueryStream};
-use crate::transport::PacketIo;
+use crate::transport::{PacketIo, Transport};
 use crate::{Error, Result, browser};
 
 /// Reads the token stream of the current response, packet by packet.
@@ -50,7 +53,8 @@ pub struct Client {
     reader: ResponseReader,
     info: ConnectionResult,
     config: Config,
-    transaction: u64,
+    /// Transaction descriptor, shared by the MARS sessions of a connection (they share its transaction).
+    transaction: Arc<AtomicU64>,
     database: Option<String>,
     reset_pending: bool,
     command_timeout: Option<Duration>,
@@ -60,6 +64,8 @@ pub struct Client {
     prepared: HashMap<u64, PreparedHandle>,
     /// The `sp_prepexec` of the current response, whose handle is not read yet.
     pending_prepare: Option<PendingPrepare>,
+    /// The multiplexed connection, when MARS is enabled.
+    mux: Option<Mux>,
 }
 
 /// Token provider used when the configuration does not need one.
@@ -129,6 +135,15 @@ impl Client {
                 continue;
             }
 
+            let mut io = io;
+            let mux = if info.mars {
+                // SMP starts once the login completes ([MS-TDS] 3.2.5.7).
+                let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
+                io.transport = Transport::Mars(mux.open()?);
+                Some(mux)
+            } else {
+                None
+            };
             let mut decoder = TokenDecoder::new(info.tds_version());
             decoder.set_data_classification_version(info.data_classification_version());
             return Ok(Self {
@@ -138,12 +153,13 @@ impl Client {
                 database: info.database.clone(),
                 info,
                 config,
-                transaction: 0,
+                transaction: Arc::new(AtomicU64::new(0)),
                 reset_pending: false,
                 command_timeout: None,
                 attention_pending: false,
                 prepared: HashMap::new(),
                 pending_prepare: None,
+                mux,
             });
         }
     }
@@ -169,11 +185,48 @@ impl Client {
 
     /// The current transaction descriptor (0 outside of a transaction).
     pub fn transaction_descriptor(&self) -> u64 {
-        self.transaction
+        self.transaction.load(Ordering::Relaxed)
     }
 
     pub fn in_transaction(&self) -> bool {
-        self.transaction != 0
+        self.transaction_descriptor() != 0
+    }
+
+    /// `true` when Multiple Active Result Sets are enabled (`MultipleActiveResultSets=true`, accepted by the
+    /// server): [`Client::new_session`] can then open more sessions on this connection.
+    pub fn is_mars(&self) -> bool {
+        self.mux.is_some()
+    }
+
+    /// Opens another session on this MARS connection: a `Client` that runs its own requests while other sessions
+    /// have theirs in flight. Sessions share the server process (`@@SPID`), temporary tables and the
+    /// transaction; each has its own database context and SET options for the duration of its batches.
+    ///
+    /// The session is closed when the returned client is closed or dropped; the connection stays open while
+    /// any of its sessions does.
+    pub fn new_session(&self) -> Result<Client> {
+        let mux = self.mux.as_ref().ok_or_else(|| {
+            Error::Usage(String::from(
+                "MARS is not enabled on this connection: set MultipleActiveResultSets=true",
+            ))
+        })?;
+        let mut decoder = TokenDecoder::new(self.info.tds_version());
+        decoder.set_data_classification_version(self.info.data_classification_version());
+        Ok(Client {
+            io: PacketIo::with_transport(Transport::Mars(mux.open()?), self.io.packet_size),
+            decoder,
+            reader: ResponseReader::default(),
+            info: self.info.clone(),
+            config: self.config.clone(),
+            transaction: Arc::clone(&self.transaction),
+            database: self.database.clone(),
+            reset_pending: false,
+            command_timeout: self.command_timeout,
+            attention_pending: false,
+            prepared: HashMap::new(),
+            pending_prepare: None,
+            mux: Some(mux.clone()),
+        })
     }
 
     /// Maximum time to wait for each part of a response; on expiry the request is cancelled.
@@ -304,7 +357,7 @@ impl Client {
     }
 
     pub(crate) fn headers(&self) -> AllHeaders {
-        AllHeaders::with_transaction(self.transaction)
+        AllHeaders::with_transaction(self.transaction_descriptor())
     }
 
     pub(crate) fn packet_size(&self) -> usize {
@@ -437,11 +490,11 @@ impl Client {
         }
         if let Token::EnvChange(change) = token {
             match change {
-                EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
+                EnvChange::BeginTransaction(descriptor) => self.transaction.store(*descriptor, Ordering::Relaxed),
                 EnvChange::CommitTransaction(_)
                 | EnvChange::RollbackTransaction(_)
                 | EnvChange::TransactionEnded(_)
-                | EnvChange::DefectTransaction(_) => self.transaction = 0,
+                | EnvChange::DefectTransaction(_) => self.transaction.store(0, Ordering::Relaxed),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 EnvChange::PacketSize { new, .. } => {
                     self.io.packet_size = usize::try_from(*new).unwrap_or(self.io.packet_size);

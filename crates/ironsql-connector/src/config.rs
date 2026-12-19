@@ -242,6 +242,9 @@ pub struct Config {
     pub connect_timeout: Duration,
     /// Maximum number of routing redirections followed (Azure SQL gateway, Always On read-only routing).
     pub max_redirections: u8,
+    /// Requests Multiple Active Result Sets: several requests in flight on one connection, each in its own
+    /// [MC-SMP] session.
+    pub mars: bool,
     pub features: Features,
 }
 
@@ -264,6 +267,7 @@ impl Default for Config {
             application_intent: ApplicationIntent::default(),
             connect_timeout: Duration::from_secs(15),
             max_redirections: 5,
+            mars: false,
             features: Features::default(),
         }
     }
@@ -288,7 +292,8 @@ impl Config {
     /// `Integrated Security`/`Trusted_Connection`, `Authentication`, `Domain`, `KDC`, `Server SPN`,
     /// `Channel Binding`, `SSPI Library` (`auto`, `sspi-rs`, `system`), `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
     /// `Application Name`/`App`, `Workstation ID`/`WSID`, `Current Language`/`Language`, `Packet Size`,
-    /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`.
+    /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
+    /// `MultipleActiveResultSets`/`MARS Connection`.
     /// Unknown keys are ignored.
     pub fn from_connection_string(s: &str) -> ConnectorResult<Self> {
         let mut config = Self::default();
@@ -323,6 +328,9 @@ impl Config {
                 "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
                 "encrypt" => config.encryption = value.parse()?,
                 "trustservercertificate" => config.trust_server_certificate = parse_bool(&key, &value, false)?,
+                "multipleactiveresultsets" | "marsconnection" | "mars" => {
+                    config.mars = parse_bool(&key, &value, false)?
+                }
                 "hostnameincertificate" => config.host_name_in_certificate = Some(value),
                 "servercertificate" => config.server_certificate = Some(value),
                 "applicationname" | "app" => config.application_name = value,

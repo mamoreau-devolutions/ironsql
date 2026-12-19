@@ -3,6 +3,7 @@
 pub mod config;
 pub mod connector;
 mod error;
+pub mod mars;
 pub mod sspi_auth;
 #[cfg(windows)]
 mod system_sspi;

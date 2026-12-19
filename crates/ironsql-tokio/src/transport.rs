@@ -16,6 +16,8 @@ use crate::{Error, Result};
 pub(crate) enum Transport {
     Plain(TcpStream),
     Tls(Box<ironsql_tls::TlsStream<TcpStream>>),
+    /// A MARS session over the connection's transport.
+    Mars(crate::mars::SmpStream),
     /// Placeholder while the stream is being upgraded or downgraded.
     Closed,
 }
@@ -46,7 +48,11 @@ impl Transport {
     }
 
     pub(crate) fn is_tls(&self) -> bool {
-        matches!(self, Self::Tls(_))
+        match self {
+            Self::Tls(_) => true,
+            Self::Mars(session) => session.is_encrypted(),
+            Self::Plain(_) | Self::Closed => false,
+        }
     }
 }
 
@@ -59,6 +65,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Mars(s) => Pin::new(s).poll_read(cx, buf),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -69,6 +76,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Mars(s) => Pin::new(s).poll_write(cx, buf),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -77,6 +85,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Mars(s) => Pin::new(s).poll_flush(cx),
             Self::Closed => Poll::Ready(Err(closed())),
         }
     }
@@ -85,6 +94,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Mars(s) => Pin::new(s).poll_shutdown(cx),
             Self::Closed => Poll::Ready(Ok(())),
         }
     }
@@ -105,9 +115,13 @@ pub(crate) struct PacketIo {
 
 impl PacketIo {
     pub(crate) fn new(stream: TcpStream) -> Self {
+        Self::with_transport(Transport::Plain(stream), ironsql_pdu::packet::DEFAULT_PACKET_SIZE)
+    }
+
+    pub(crate) fn with_transport(transport: Transport, packet_size: usize) -> Self {
         Self {
-            transport: Transport::Plain(stream),
-            packet_size: ironsql_pdu::packet::DEFAULT_PACKET_SIZE,
+            transport,
+            packet_size,
             packet_id: 1,
             header: [0; HEADER_SIZE],
             header_filled: 0,

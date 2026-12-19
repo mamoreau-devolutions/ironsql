@@ -23,3 +23,4 @@ The oracles are used by:
 | `type_value` | A TYPE_INFO followed by values of that type |
 | `round_trip` | PRELOGIN, LOGIN7 and typed values: re-encoding a decoded message is stable |
 | `connector` | Server messages (u16 length-prefixed) fed to the client connection state machine |
+| `smp_session` | Operations on a MARS (SMP) session: received headers, sends, reads, close |

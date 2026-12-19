@@ -268,6 +268,36 @@ fn round_trip() {
     run("round_trip", ironsql_fuzzing::round_trip, seeds);
 }
 
+/// SMP operation sequences: SYN-like openings, data in both directions, acknowledgements, closings.
+fn smp_scripts() -> Vec<Vec<u8>> {
+    let header = |kind: u8, sequence: u32, window: u32| {
+        let mut bytes = vec![0x53, kind, 7, 0];
+        let length: u32 = if kind == 0x08 { 20 } else { 16 };
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&sequence.to_le_bytes());
+        bytes.extend_from_slice(&window.to_le_bytes());
+        bytes
+    };
+    let mut exchange = Vec::new();
+    for sequence in 1..=6 {
+        exchange.push(1); // send
+        exchange.push(0); // receive DATA
+        exchange.extend(header(0x08, sequence, sequence + 4));
+        exchange.push(2); // consume
+    }
+    exchange.push(0);
+    exchange.extend(header(0x02, 6, 12)); // ACK
+    exchange.push(3); // close
+    exchange.push(0);
+    exchange.extend(header(0x04, 6, 12)); // FIN
+    vec![exchange, vec![1, 1, 1, 1, 1, 2, 2, 2, 3, 3]]
+}
+
+#[test]
+fn smp_session() {
+    run("smp_session", ironsql_fuzzing::smp_session, smp_scripts());
+}
+
 #[test]
 fn connector() {
     run("connector", ironsql_fuzzing::connector, corpus("connector"));

@@ -6,12 +6,12 @@ use ironsql_pdu::types::{SqlValue, param_type_info};
 /// A Rust value usable as a query parameter.
 ///
 /// Implemented for every type convertible into [`SqlValue`] (integers, floats, strings, byte buffers, decimals,
-/// GUIDs, date and time types, vectors, and `Option` of those).
-pub trait ToSql {
+/// GUIDs, date and time types, vectors, and `Option` of those). `Sync`, so that request futures are `Send`.
+pub trait ToSql: Sync {
     fn to_sql(&self) -> SqlValue;
 }
 
-impl<T: Clone + Into<SqlValue>> ToSql for T {
+impl<T: Clone + Into<SqlValue> + Sync> ToSql for T {
     fn to_sql(&self) -> SqlValue {
         self.clone().into()
     }

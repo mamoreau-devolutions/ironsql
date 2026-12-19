@@ -78,6 +78,9 @@ pub struct ConnectionResult {
     pub routing: Option<RoutingInfo>,
     /// Session state sent during login, when session recovery was requested.
     pub session_state: Option<SessionState>,
+    /// Multiple Active Result Sets were requested and the server accepted them: requests go through [MC-SMP]
+    /// sessions once the login completes.
+    pub mars: bool,
 }
 
 impl ConnectionResult {
@@ -318,6 +321,7 @@ impl ClientConnector {
             instance,
             thread_id: Some(std::process::id()),
             fed_auth_required: self.config.credentials.is_federated().then_some(true),
+            mars: self.config.mars,
             ..PreLogin::default()
         };
 
@@ -560,6 +564,7 @@ impl ClientConnector {
             messages: acc.messages,
             routing: acc.routing,
             session_state: acc.session_state,
+            mars: self.config.mars && self.server_prelogin.as_ref().is_some_and(|p| p.mars),
         })
     }
 }

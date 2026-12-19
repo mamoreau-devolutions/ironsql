@@ -55,3 +55,9 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "smp_session"
+path = "fuzz_targets/smp_session.rs"
+test = false
+doc = false
+bench = false
