@@ -1,0 +1,22 @@
+[package]
+name = "ironsql-fuzzing"
+version = "0.0.0"
+readme = "README.md"
+description = "Fuzzing oracles for ironsql, shared by the cargo-fuzz targets and the stable smoke test"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+
+[dependencies]
+ironsql-core.workspace = true
+ironsql-pdu.workspace = true
+ironsql-connector.workspace = true
+
+[lints]
+workspace = true

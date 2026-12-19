@@ -10,9 +10,9 @@ use std::time::Duration;
 use ironsql_tokio::pdu::rpc::ProcId;
 use ironsql_tokio::pdu::types::DataType;
 use ironsql_tokio::{
-    Client, Config, Credentials, Date, DateTime2, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SqlValue, SspiBackend, SspiCredentials,
-    SspiPackage, TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
+    BulkOptions, Client, Config, Credentials, Date, DateTime2, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
+    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SortOrder, SqlValue, SspiBackend,
+    SspiCredentials, SspiPackage, TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
 };
 
 const DEFAULT_PASSWORD: &str = "IronSql!Passw0rd";
@@ -811,4 +811,208 @@ async fn integrated_authentication() {
             row.get::<&str>(1).unwrap()
         );
     }
+}
+
+#[tokio::test]
+async fn bulk_insert_options() {
+    let mut client = client_or_skip!();
+    client
+        .execute(
+            "CREATE TABLE #opts (id int IDENTITY PRIMARY KEY, a nvarchar(10) NULL DEFAULT N'dflt',
+                b int NOT NULL CHECK (b >= 0), c int NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Identity values kept, NULLs kept over defaults, hints accepted.
+    let options = BulkOptions {
+        keep_identity: true,
+        keep_nulls: true,
+        table_lock: true,
+        check_constraints: true,
+        fire_triggers: true,
+        order: vec![(String::from("id"), SortOrder::Ascending)],
+        rows_per_batch: Some(2),
+        kilobytes_per_batch: Some(64),
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    assert_eq!(bulk.columns().len(), 4);
+    bulk.send(&[SqlValue::Int(10), SqlValue::Null, SqlValue::Int(1), SqlValue::Int(7)])
+        .await
+        .unwrap();
+    bulk.send(&[SqlValue::Int(20), SqlValue::from("x"), SqlValue::Int(2), SqlValue::Null])
+        .await
+        .unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 2);
+
+    // A subset of columns in another order; without KEEP_NULLS the default applies.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("B"), String::from("a")]),
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(3), SqlValue::Null]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+
+    let rows = client
+        .query("SELECT id, a, b, c FROM #opts ORDER BY b", &[])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let values: Vec<(i32, Option<String>, i32, Option<i32>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get(0).unwrap(),
+                r.get(1).unwrap(),
+                r.get(2).unwrap(),
+                r.get(3).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(values[0], (10, None, 1, Some(7)));
+    assert_eq!(values[1], (20, Some(String::from("x")), 2, None));
+    assert_eq!(values[2].1.as_deref(), Some("dflt"));
+    assert!(values[2].0 > 20, "generated identity {}", values[2].0);
+
+    // CHECK_CONSTRAINTS rejects rows breaking a constraint.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("b")]),
+        check_constraints: true,
+        ..BulkOptions::default()
+    };
+    let mut bulk = client.bulk_insert_with("#opts", &options).await.unwrap();
+    bulk.send(&[SqlValue::Int(-1)]).await.unwrap();
+    assert!(bulk.finalize().await.is_err());
+
+    // Unknown and generated columns are refused before anything is sent.
+    let options = BulkOptions {
+        columns: Some(vec![String::from("missing")]),
+        ..BulkOptions::default()
+    };
+    assert!(matches!(
+        client.bulk_insert_with("#opts", &options).await,
+        Err(Error::Usage(_))
+    ));
+    let options = BulkOptions {
+        columns: Some(vec![String::from("id")]),
+        ..BulkOptions::default()
+    };
+    assert!(matches!(
+        client.bulk_insert_with("#opts", &options).await,
+        Err(Error::Usage(_))
+    ));
+    client.execute("SELECT 1", &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn prepared_statements() {
+    let mut client = client_or_skip!();
+    let statement = client.prepare("SELECT @P1 + 1 AS v");
+    assert!(!client.is_prepared(&statement));
+
+    let value = |rows: Vec<ironsql_tokio::Row>| rows[0].get::<i32>(0).unwrap();
+    let rows = client
+        .query_prepared(&statement, &[&1i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(value(rows), 2);
+    assert!(client.is_prepared(&statement));
+
+    // Executed by handle; the handle never shows up as an output parameter.
+    let output = client
+        .query_prepared(&statement, &[&41i32])
+        .await
+        .unwrap()
+        .into_procedure_output()
+        .await
+        .unwrap();
+    assert!(output.output.is_empty(), "{:?}", output.output);
+    assert_eq!(output.results[0][0].get::<i32>(0).unwrap(), 42);
+
+    // Another parameter type prepares again.
+    let rows = client
+        .query_prepared(&statement, &[&Decimal::new(15, 1)])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<Decimal>(0).unwrap().to_string(), "2.5");
+
+    // A response dropped before its end still records the handle.
+    let other = client.prepare("SELECT n FROM (VALUES (1), (2), (3)) t(n) WHERE n >= @P1");
+    drop(client.query_prepared(&other, &[&1i32]).await.unwrap());
+    client.execute("SELECT 1", &[]).await.unwrap();
+    assert!(client.is_prepared(&other));
+    let rows = client
+        .query_prepared(&other, &[&2i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    // A runtime error keeps the statement usable.
+    let divide = client.prepare("SELECT 10 / @P1");
+    assert!(
+        client
+            .query_prepared(&divide, &[&0i32])
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .is_err()
+    );
+    let rows = client
+        .query_prepared(&divide, &[&5i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(value(rows), 2);
+
+    // DML through execute_prepared.
+    client.execute("CREATE TABLE #p (n int)", &[]).await.unwrap();
+    let insert = client.prepare("INSERT INTO #p VALUES (@P1), (@P1 + 1)");
+    for n in [1i32, 10] {
+        let result = client.execute_prepared(&insert, &[&n]).await.unwrap();
+        assert_eq!(result.total(), 2);
+    }
+
+    // A reset releases the plans on the server; the statement is prepared again.
+    client.reset_connection();
+    assert!(!client.is_prepared(&statement));
+    let rows = client
+        .query_prepared(&statement, &[&1i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(value(rows), 2);
+
+    // Unprepared explicitly, then used on another connection.
+    client.unprepare(&statement).await.unwrap();
+    assert!(!client.is_prepared(&statement));
+    let mut second = client_or_skip!();
+    let rows = second
+        .query_prepared(&statement, &[&9i32])
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(value(rows), 10);
+    assert!(second.is_prepared(&statement));
+    assert!(!client.is_prepared(&statement));
 }

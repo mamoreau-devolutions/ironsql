@@ -113,7 +113,8 @@ pub struct SspiCredentials {
     pub domain: Option<String>,
     /// KDC address, such as `tcp://dc.example.com:88`. When missing, the KDC is discovered.
     pub kdc_url: Option<String>,
-    /// Service principal name. Defaults to `MSSQLSvc/<host>:<port>`.
+    /// Service principal name. Defaults to `MSSQLSvc/<host>:<port>`, with the canonical (fully qualified) host
+    /// name when the driver resolved it (see [`crate::ClientConnector::with_canonical_host`]).
     pub spn: Option<String>,
     /// Feed the TLS `tls-server-end-point` channel binding into SSPI (Extended Protection).
     pub channel_binding: bool,

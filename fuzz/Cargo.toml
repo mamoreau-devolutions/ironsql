@@ -1,0 +1,57 @@
+[package]
+name = "ironsql-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for ironsql"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: built with the nightly toolchain by cargo-fuzz.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironsql-fuzzing = { path = "../crates/ironsql-fuzzing" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "pdu_decode"
+path = "fuzz_targets/pdu_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_stream"
+path = "fuzz_targets/token_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "type_value"
+path = "fuzz_targets/type_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "round_trip"
+path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connector"
+path = "fuzz_targets/connector.rs"
+test = false
+doc = false
+bench = false
+

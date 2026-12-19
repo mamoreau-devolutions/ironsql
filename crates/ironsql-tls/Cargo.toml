@@ -26,7 +26,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 rustls-native-certs = { version = "0.8", optional = true }
 tokio-native-tls = { version = "0.3", optional = true } # public
 native-tls = { version = "0.2", features = ["alpn"], optional = true }
-sha2 = "0.10"
+# Same version as sspi, which already brings it in.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]

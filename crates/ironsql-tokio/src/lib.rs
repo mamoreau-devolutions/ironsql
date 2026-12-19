@@ -3,13 +3,15 @@
 pub mod browser;
 mod bulk;
 mod client;
+mod dns;
 mod error;
 mod params;
+mod prepared;
 mod row;
 mod stream;
 mod transport;
 
-pub use bulk::{BulkInsert, quote_name};
+pub use bulk::{BulkInsert, BulkOptions, SortOrder, quote_name};
 pub use client::Client;
 pub use error::{Error, Result};
 pub use ironsql_connector::{
@@ -25,6 +27,7 @@ pub use ironsql_pdu::types::{
     TypeLength, Vector,
 };
 pub use params::ToSql;
+pub use prepared::Statement;
 pub use row::{ColumnIndex, FromSql, Row};
 pub use stream::{DoneInfo, ExecuteResult, ProcedureOutput, QueryItem, QueryStream};
 pub use {ironsql_connector as connector, ironsql_pdu as pdu};

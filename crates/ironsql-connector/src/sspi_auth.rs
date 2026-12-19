@@ -1,6 +1,6 @@
 //! Integrated (Windows) authentication through `sspi-rs` or the system security library.
 //!
-//! The library is chosen for each connection with [`SspiBackend`](crate::SspiBackend).
+//! The library is chosen for each connection with [`crate::SspiBackend`].
 //!
 //! The SSPI exchange is carried in TDS messages: the first token goes in the LOGIN7 `SSPI` field, the server
 //! answers with an SSPI token (0xED), and the client continues with SSPI messages (packet type 0x11) until

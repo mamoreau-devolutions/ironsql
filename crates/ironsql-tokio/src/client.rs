@@ -1,6 +1,7 @@
 //! The asynchronous client.
 
 use core::future::Future;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use ironsql_connector::config::DEFAULT_PORT;
@@ -16,6 +17,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
 use crate::params::{ToSql, sp_executesql};
+use crate::prepared::{PendingPrepare, PreparedHandle};
 use crate::stream::{ExecuteResult, QueryStream};
 use crate::transport::PacketIo;
 use crate::{Error, Result, browser};
@@ -54,6 +56,10 @@ pub struct Client {
     command_timeout: Option<Duration>,
     /// An attention was sent and its acknowledgement is not yet read.
     attention_pending: bool,
+    /// Statements prepared on this connection, by statement id.
+    prepared: HashMap<u64, PreparedHandle>,
+    /// The `sp_prepexec` of the current response, whose handle is not read yet.
+    pending_prepare: Option<PendingPrepare>,
 }
 
 /// Token provider used when the configuration does not need one.
@@ -136,6 +142,8 @@ impl Client {
                 reset_pending: false,
                 command_timeout: None,
                 attention_pending: false,
+                prepared: HashMap::new(),
+                pending_prepare: None,
             });
         }
     }
@@ -178,8 +186,10 @@ impl Client {
     }
 
     /// Resets the session state (like `sp_reset_connection`) with the next request, as connection pools do.
+    /// Statements prepared on the connection are released by the reset and prepared again when they next run.
     pub fn reset_connection(&mut self) {
         self.reset_pending = true;
+        self.prepared.clear();
     }
 
     /// Runs a batch without parameters. The batch may contain several statements and return several result sets.
@@ -212,12 +222,30 @@ impl Client {
 
     /// Sends several procedure calls in one request.
     pub async fn rpc_batch(&mut self, calls: Vec<RpcCall<'_>>) -> Result<QueryStream<'_>> {
+        self.rpc_batch_preparing(calls, None).await
+    }
+
+    /// Sends procedure calls, one of which may be a `sp_prepexec` whose handle the response carries.
+    pub(crate) async fn rpc_batch_preparing(
+        &mut self,
+        calls: Vec<RpcCall<'_>>,
+        pending: Option<PendingPrepare>,
+    ) -> Result<QueryStream<'_>> {
         let payload = encode_vec(&RpcRequest {
             headers: self.headers(),
             calls,
         })?;
         self.send_request(PacketType::Rpc, &payload).await?;
+        self.pending_prepare = pending;
         Ok(QueryStream::new(self))
+    }
+
+    pub(crate) fn prepared_handle(&self, statement: u64) -> Option<&PreparedHandle> {
+        self.prepared.get(&statement)
+    }
+
+    pub(crate) fn forget_prepared(&mut self, statement: u64) -> Option<PreparedHandle> {
+        self.prepared.remove(&statement)
     }
 
     /// Starts a transaction with a transaction manager request.
@@ -286,6 +314,7 @@ impl Client {
     /// Finishes reading any previous response, then sends a request message.
     pub(crate) async fn send_request(&mut self, ty: PacketType, payload: &[u8]) -> Result<()> {
         self.finish_response().await?;
+        self.pending_prepare = None;
         let status = if core::mem::take(&mut self.reset_pending) {
             PacketStatus::RESET_CONNECTION
         } else {
@@ -357,8 +386,10 @@ impl Client {
                 match self.decoder.decode(&mut cursor) {
                     Ok(token) => {
                         reader.pos += cursor.pos();
-                        self.on_token(&token);
-                        return Ok(Some(token));
+                        if self.on_token(&token) {
+                            return Ok(Some(token));
+                        }
+                        continue;
                     }
                     Err(e) if e.is_incomplete() && !reader.eom => {}
                     Err(e) => {
@@ -391,7 +422,19 @@ impl Client {
         Ok(())
     }
 
-    fn on_token(&mut self, token: &Token) {
+    /// Tracks session state from a token; returns `false` for tokens consumed by the client (the handle of a
+    /// `sp_prepexec`).
+    fn on_token(&mut self, token: &Token) -> bool {
+        if let Token::ReturnValue(value) = token
+            && let Some(pending) = &self.pending_prepare
+            && let Some(prepared) = pending.handle_from(value)
+        {
+            self.pending_prepare = None;
+            if let Some((statement, handle)) = prepared {
+                self.prepared.insert(statement, handle);
+            }
+            return false;
+        }
         if let Token::EnvChange(change) = token {
             match change {
                 EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
@@ -406,6 +449,7 @@ impl Client {
                 _ => {}
             }
         }
+        true
     }
 }
 
@@ -432,7 +476,12 @@ where
     };
 
     let host = config.host.clone();
-    let mut connector = ClientConnector::new(config, host, port);
+    let mut connector = ClientConnector::new(config, host.clone(), port);
+    if connector.needs_canonical_host()
+        && let Some(canonical) = crate::dns::canonical_host_name(&host).await
+    {
+        connector = connector.with_canonical_host(canonical);
+    }
     let mut io = PacketIo::new(tcp);
     let mut input: Option<Vec<u8>> = None;
 

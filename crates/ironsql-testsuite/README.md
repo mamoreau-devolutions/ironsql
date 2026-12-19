@@ -14,7 +14,7 @@ Environment variables:
 - `IRONSQL_TEST_USERNAME`: login (default: `sa`); `DOMAIN\user` or `user@REALM` for Windows authentication
 - `IRONSQL_TEST_PASSWORD`: password (default: the `sa` password in `testsuite/docker-compose.yml`)
 - `IRONSQL_TEST_AUTH`: `sql` (default), `ntlm`, `kerberos` or `negotiate`
-- `IRONSQL_TEST_SPN`: service principal name for Kerberos (default: `MSSQLSvc/host:port`)
+- `IRONSQL_TEST_SPN`: service principal name for Kerberos (default: `MSSQLSvc/<canonical host name>:port`)
 - `IRONSQL_TEST_SSPI_LIBRARY`: `auto` (default), `sspi-rs` or `system` (Windows SSPI); the
   `integrated_authentication` test runs both libraries regardless
 - `IRONSQL_TEST_KDC`: KDC URL such as `tcp://dc.example.com:88` (default: discovered through DNS)
@@ -37,3 +37,12 @@ cargo test -p ironsql-testsuite
 
 When SQL Server runs as a virtual or machine account and no `MSSQLSvc` SPN is registered, Kerberos works with
 `IRONSQL_TEST_SPN=HOST/sql.example.com`; Negotiate falls back to NTLM without one.
+
+## Fuzzing corpus
+
+`tests/record_corpus.rs` records the seed corpus of the fuzzing targets (`fuzz/corpus`) from a server, through
+a local proxy and without encryption:
+
+```sh
+IRONSQL_TEST_SERVER=localhost,14330 cargo test -p ironsql-testsuite --test record_corpus -- --ignored
+```

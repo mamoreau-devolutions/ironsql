@@ -14,7 +14,7 @@ test = false
 
 [dev-dependencies]
 ironsql-tokio = { workspace = true, features = ["rustls"] }
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

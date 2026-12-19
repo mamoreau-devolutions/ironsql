@@ -57,7 +57,8 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   transparent, and for login-only encryption the transport can be taken back out of the TLS stream.
 - The TDS 7.x handshake is limited to TLS 1.2: SQL Server keeps wrapping TLS 1.3 post-handshake messages in
   PRELOGIN packets. TLS 1.3 is offered with TDS 8.0.
-- rustls (aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel binding hash.
+- rustls (aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
+  (certificate parsing and hashing with [picky], which sspi-rs already uses).
 
 ## ironsql-tokio
 
@@ -69,7 +70,20 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
 - A response that is not read to its end is drained before the next request. Cancellation sends an
   ATTENTION packet and reads until the DONE token with the `ATTN` flag.
 - `ENVCHANGE` tokens keep the transaction descriptor (sent in `ALL_HEADERS`), database and packet size current.
-- `QueryStream`, `Row` with `FromSql`, `ToSql` parameters, `BulkInsert`, SQL Browser lookup.
+- `QueryStream`, `Row` with `FromSql`, `ToSql` parameters, `BulkInsert` with `BulkOptions`, SQL Browser lookup.
+- Prepared statements: `Client::prepare` only assigns an id. The first run on a connection is a `sp_prepexec`
+  whose `@handle` output parameter is captured from the RETURNVALUE token (and hidden from the caller); later
+  runs are `sp_execute` with that handle. Changed parameter types prepare again; a connection reset forgets
+  the handles, which the server releases.
+- SPNs: for SSPI logins without an explicit SPN, the driver resolves the canonical host name
+  (`getaddrinfo` with `AI_CANONNAME`) and hands it to the connector, which stays free of I/O.
+
+## Fuzzing
+
+`ironsql-fuzzing` holds the oracles (decoders, token streams, typed values, re-encoding stability, the
+connection state machine). The `fuzz/` cargo-fuzz targets call them; so does a stable smoke test that
+mutates the corpus in `fuzz/corpus`, recorded from SQL Server by the testsuite's `record_corpus` test.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP
+[picky]: https://github.com/Devolutions/picky-rs
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

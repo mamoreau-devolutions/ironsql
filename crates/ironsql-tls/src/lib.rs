@@ -7,7 +7,8 @@ mod framed;
 
 use std::io;
 
-use sha2::Digest as _;
+use picky::hash::HashAlgorithm;
+use picky::signature::SignatureAlgorithm;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use self::framed::PreloginFramed;
@@ -271,74 +272,70 @@ where
 }
 
 /// Hashes a certificate for `tls-server-end-point`: with the hash of its signature algorithm, and SHA-256
-/// when that is MD5 or SHA-1 (RFC 5929 section 4.1).
+/// when that is MD5 or SHA-1 or cannot be determined (RFC 5929 section 4.1).
 pub fn certificate_hash(der: &[u8]) -> Vec<u8> {
-    match signature_hash(der) {
-        SignatureHash::Sha384 => sha2::Sha384::digest(der).to_vec(),
-        SignatureHash::Sha512 => sha2::Sha512::digest(der).to_vec(),
-        SignatureHash::Sha256 => sha2::Sha256::digest(der).to_vec(),
+    end_point_hash(der).digest(der)
+}
+
+fn end_point_hash(der: &[u8]) -> HashAlgorithm {
+    let signature = picky::x509::Cert::from_der(der)
+        .ok()
+        .and_then(|cert| SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm()).ok());
+    match signature.map(|signature| signature.hash_algorithm()) {
+        None | Some(HashAlgorithm::MD5 | HashAlgorithm::SHA1) => HashAlgorithm::SHA2_256,
+        Some(hash) => hash,
     }
-}
-
-enum SignatureHash {
-    Sha256,
-    Sha384,
-    Sha512,
-}
-
-fn signature_hash(der: &[u8]) -> SignatureHash {
-    const SHA384_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
-    const SHA512_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
-    const ECDSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
-    const ECDSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04];
-
-    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm AlgorithmIdentifier, signature }
-    let oid = (|| {
-        let (_, certificate, _) = read_tlv(der)?;
-        let (_, _tbs, rest) = read_tlv(certificate)?;
-        let (_, algorithm, _) = read_tlv(rest)?;
-        let (tag, oid, _) = read_tlv(algorithm)?;
-        (tag == 0x06).then_some(oid)
-    })();
-
-    match oid {
-        Some(SHA384_RSA | ECDSA_SHA384) => SignatureHash::Sha384,
-        Some(SHA512_RSA | ECDSA_SHA512) => SignatureHash::Sha512,
-        _ => SignatureHash::Sha256,
-    }
-}
-
-/// Reads one DER TLV: returns (tag, content, rest).
-fn read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, rest) = data.split_first()?;
-    let (&first, rest) = rest.split_first()?;
-    let (len, rest) = if first < 0x80 {
-        (usize::from(first), rest)
-    } else {
-        let count = usize::from(first & 0x7F);
-        if count == 0 || count > 4 {
-            return None;
-        }
-        let (bytes, rest) = rest.split_at_checked(count)?;
-        let len = bytes.iter().fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
-        (len, rest)
-    };
-    let (content, rest) = rest.split_at_checked(len)?;
-    Some((tag, content, rest))
 }
 
 #[cfg(test)]
 mod tests {
+    use picky::key::{EcCurve, EdAlgorithm, PrivateKey};
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::DirectoryName;
+
     use super::*;
 
+    fn certificate(key: &PrivateKey, signature: SignatureAlgorithm) -> Vec<u8> {
+        CertificateBuilder::new()
+            .validity(UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2034, 1, 1).unwrap())
+            .self_signed(DirectoryName::new_common_name("ironsql"), key)
+            .signature_hash_type(signature)
+            .build()
+            .unwrap()
+            .to_der()
+            .unwrap()
+    }
+
     #[test]
-    fn tlv_walk() {
-        // SEQUENCE { SEQUENCE {}, SEQUENCE { OID ecdsa-with-SHA384 }, BIT STRING {} }
-        let der = [
-            0x30, 0x10, 0x30, 0x00, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03, 0x03, 0x00,
-        ];
-        assert!(matches!(signature_hash(&der[..der.len()]), SignatureHash::Sha384));
-        assert_eq!(certificate_hash(&der).len(), 48);
-        assert_eq!(certificate_hash(&[0x30, 0x00]).len(), 32);
+    fn end_point_hash_follows_the_signature() {
+        use HashAlgorithm::{MD5, SHA1, SHA2_256, SHA2_384, SHA2_512};
+        use SignatureAlgorithm::{Ecdsa, RsaPkcs1v15};
+
+        let p256 = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+        let p384 = PrivateKey::generate_ec(EcCurve::NistP384).unwrap();
+        let rsa = PrivateKey::generate_rsa(1024).unwrap();
+        for (key, signature, expected) in [
+            (&p256, Ecdsa(SHA2_256), SHA2_256),
+            (&p384, Ecdsa(SHA2_384), SHA2_384),
+            (&rsa, RsaPkcs1v15(SHA2_512), SHA2_512),
+            // MD5 and SHA-1 are replaced with SHA-256.
+            (&rsa, RsaPkcs1v15(SHA1), SHA2_256),
+            (&rsa, RsaPkcs1v15(MD5), SHA2_256),
+        ] {
+            let der = certificate(key, signature);
+            assert_eq!(end_point_hash(&der), expected, "{signature:?}");
+            assert_eq!(certificate_hash(&der), expected.digest(&der));
+        }
+
+        let ed25519 = PrivateKey::generate_ed(EdAlgorithm::Ed25519, true).unwrap();
+        let der = certificate(&ed25519, SignatureAlgorithm::Ed25519);
+        assert_eq!(certificate_hash(&der).len(), 64);
+    }
+
+    #[test]
+    fn end_point_hash_of_garbage_is_sha256() {
+        assert_eq!(end_point_hash(&[0x30, 0x00]), HashAlgorithm::SHA2_256);
+        assert_eq!(certificate_hash(&[]).len(), 32);
     }
 }

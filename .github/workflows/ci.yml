@@ -52,6 +52,41 @@ jobs:
             exit 1
           fi
 
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --profile minimal
+
+      - name: Mutation smoke test (stable)
+        env:
+          IRONSQL_FUZZ_ITERATIONS: "1000000"
+        run: cargo test --release -p ironsql-fuzzing --locked
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz (coverage-guided, nightly)
+        working-directory: fuzz
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=60
+            echo "::endgroup::"
+          done
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   integration:
     name: Integration [SQL Server ${{ matrix.version }}]
     runs-on: ubuntu-latest

@@ -125,6 +125,8 @@ enum State {
 pub struct ClientConnector {
     config: Config,
     host: String,
+    /// Canonical (fully qualified) name of `host`, for the default SPN.
+    canonical_host: Option<String>,
     port: u16,
     state: State,
     network: Arc<dyn NetworkClient>,
@@ -166,6 +168,7 @@ impl ClientConnector {
         Self {
             config,
             host: host.into(),
+            canonical_host: None,
             port,
             state: State::Start,
             network: Arc::new(KdcClient),
@@ -176,6 +179,18 @@ impl ClientConnector {
             decoder: TokenDecoder::new(TdsVersion::V7_4),
             accumulated: Accumulated::default(),
         }
+    }
+
+    /// Sets the canonical (fully qualified) name of the server, resolved by the driver through DNS. The default
+    /// SPN, `MSSQLSvc/<host>:<port>`, uses it instead of the name as given, like other Windows clients do.
+    pub fn with_canonical_host(mut self, canonical_host: impl Into<String>) -> Self {
+        self.canonical_host = Some(canonical_host.into());
+        self
+    }
+
+    /// `true` when the connection needs an SPN derived from the host name (SSPI without an explicit SPN).
+    pub fn needs_canonical_host(&self) -> bool {
+        matches!(&self.config.credentials, Credentials::Sspi(sspi) if sspi.spn.is_none())
     }
 
     /// Replaces the network client used to reach the KDC (Kerberos).
@@ -375,10 +390,13 @@ impl ClientConnector {
                 login.password.clone_from(password);
             }
             Credentials::Sspi(credentials) => {
-                let spn = credentials
-                    .spn
-                    .clone()
-                    .unwrap_or_else(|| format!("MSSQLSvc/{}:{}", self.host, self.port));
+                let spn = credentials.spn.clone().unwrap_or_else(|| {
+                    format!(
+                        "MSSQLSvc/{}:{}",
+                        self.canonical_host.as_ref().unwrap_or(&self.host),
+                        self.port
+                    )
+                });
                 let mut session =
                     SspiSession::new(credentials, spn, &config.workstation_id, Arc::clone(&self.network))?;
                 if credentials.channel_binding

@@ -15,13 +15,16 @@ sans-I/O, and the I/O layer is a thin driver on top.
 - **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional
   TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
-  also log in as the current user), with `SSPI Library=sspi-rs|system|auto`
-- **Queries**: SQL batches, parameterized queries (`sp_executesql`), multiple result sets, streaming rows,
+  also log in as the current user), with `SSPI Library=sspi-rs|system|auto`. The default SPN uses the
+  server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers
+- **Queries**: SQL batches, parameterized queries (`sp_executesql`), prepared statements (`sp_prepexec`, then
+  `sp_execute` by handle), multiple result sets, streaming rows,
   info/error messages, stored procedures with output parameters and return status, table-valued parameters
 - **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
   `money`, `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset`, legacy `datetime`, `xml`,
   `sql_variant`, UDT bytes, `json` and `vector` (SQL Server 2025), collations and code pages
-- **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**,
+- **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**
+  (column selection, identity values, `TABLOCK`, `KEEP_NULLS`, `CHECK_CONSTRAINTS`, `FIRE_TRIGGERS`, `ORDER`),
   **cancellation** (attention) and command timeouts, connection reset
 
 ## Crates
@@ -36,6 +39,7 @@ sans-I/O, and the I/O layer is a thin driver on top.
 | [`ironsql`](crates/ironsql) | Meta crate re-exporting the above |
 | [`ironsql-cli`](crates/ironsql-cli) | Command-line client |
 | [`ironsql-testsuite`](crates/ironsql-testsuite) | Integration tests against SQL Server containers |
+| [`ironsql-fuzzing`](crates/ironsql-fuzzing) | Fuzzing oracles, run by the [`fuzz`](fuzz) targets and a stable smoke test |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
@@ -89,6 +93,9 @@ SQL Server 2022 Linux containers do not accept TDS 8.0 strict encryption; to tes
 (`MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2025-latest`) and set `IRONSQL_TEST_STRICT=1`. The same suite
 runs against a domain-joined Windows SQL Server with NTLM, Kerberos or Negotiate (`IRONSQL_TEST_AUTH`).
 See [the testsuite README](crates/ironsql-testsuite/README.md).
+
+Decoders and the connection state machine are fuzzed: `cargo test -p ironsql-fuzzing` mutates a corpus of real
+server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guided cargo-fuzz targets.
 
 ## Known limitations
 
