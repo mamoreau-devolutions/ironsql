@@ -6,6 +6,7 @@ mod client;
 mod dns;
 mod error;
 mod mars;
+mod net;
 mod params;
 mod pool;
 mod prepared;

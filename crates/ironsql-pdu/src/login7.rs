@@ -548,7 +548,11 @@ impl<'de> Decode<'de> for Login7 {
                     }
                     let len = usize::try_from(cursor.read_u32()?).unwrap_or(usize::MAX);
                     let data = cursor.read_slice(len)?.to_vec();
-                    features.push(FeatureExt::Unknown { id, data });
+                    features.push(if id == feature_id::SESSION_RECOVERY {
+                        FeatureExt::SessionRecovery(data)
+                    } else {
+                        FeatureExt::Unknown { id, data }
+                    });
                 }
             }
         }

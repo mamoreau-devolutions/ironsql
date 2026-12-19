@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ironsql_connector::config::DEFAULT_PORT;
-use ironsql_connector::{ClientConnector, Config, ConnectionResult, EncryptionMode, Step};
+use ironsql_connector::{
+    ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, Step,
+};
 use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::AllHeaders;
+use ironsql_pdu::login7::feature_id;
 use ironsql_pdu::packet::{PacketStatus, PacketType};
 use ironsql_pdu::rpc::{RpcCall, RpcRequest};
 use ironsql_pdu::sql_batch::SqlBatch;
@@ -23,7 +26,7 @@ use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
 use crate::stream::{ExecuteResult, QueryStream};
 use crate::transport::{PacketIo, Transport};
-use crate::{Error, Result, browser};
+use crate::{Error, Result, browser, net};
 
 /// Reads the token stream of the current response, packet by packet.
 #[derive(Debug, Default)]
@@ -70,6 +73,9 @@ pub struct Client {
     broken: bool,
     /// A message is being written: if that is abandoned (the future dropped), the stream is out of step.
     writing: bool,
+    /// Session state to restore on a new connection, when the server supports session recovery.
+    recovery: Option<SessionRecovery>,
+    reconnections: u32,
 }
 
 /// Token provider used when the configuration does not need one.
@@ -103,71 +109,140 @@ impl Client {
             .map_err(|_| Error::Timeout)?
     }
 
-    async fn connect_inner<F, Fut>(mut config: Config, token_provider: &mut F) -> Result<Self>
+    async fn connect_inner<F, Fut>(config: Config, token_provider: &mut F) -> Result<Self>
     where
         F: FnMut(FedAuthInfo) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
-        let mut redirections = 0u8;
-        loop {
-            let port = match (config.port, &config.instance) {
-                (Some(port), _) => port,
-                (None, Some(instance)) => {
-                    browser::resolve_instance_port(&config.host, instance, Duration::from_secs(5)).await?
-                }
-                (None, None) => DEFAULT_PORT,
-            };
+        let (mut io, info, config) = establish(config, token_provider, None).await?;
+        let mux = if info.mars {
+            // SMP starts once the login completes ([MS-TDS] 3.2.5.7).
+            let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
+            io.transport = Transport::Mars(mux.open()?);
+            Some(mux)
+        } else {
+            None
+        };
+        let mut decoder = TokenDecoder::new(info.tds_version());
+        decoder.set_data_classification_version(info.data_classification_version());
+        // MARS sessions share the connection: they are not recovered.
+        let recovery = mux.is_none().then(|| SessionRecovery::from_login(&info)).flatten();
+        Ok(Self {
+            io,
+            decoder,
+            reader: ResponseReader::default(),
+            database: info.database.clone(),
+            info,
+            config,
+            transaction: Arc::new(AtomicU64::new(0)),
+            reset_pending: false,
+            command_timeout: None,
+            attention_pending: false,
+            prepared: HashMap::new(),
+            pending_prepare: None,
+            mux,
+            broken: false,
+            writing: false,
+            recovery,
+            reconnections: 0,
+        })
+    }
 
-            tracing::debug!(host = %config.host, port, "connecting");
-            let tcp = TcpStream::connect((config.host.as_str(), port)).await?;
-            tcp.set_nodelay(true)?;
+    /// How many times the connection was found dead and replaced, with its session restored.
+    pub fn reconnections(&self) -> u32 {
+        self.reconnections
+    }
 
-            let (io, info) = handshake(tcp, config.clone(), port, token_provider).await?;
+    /// `true` when a dead connection would be replaced before the next request, with its session restored:
+    /// reconnection is on (`ConnectRetryCount`), the server supports session recovery and marked the session
+    /// state recoverable, and no transaction is open. MARS connections are not recovered.
+    pub fn is_recoverable(&self) -> bool {
+        self.mux.is_none()
+            && self.config.connect_retry_count > 0
+            && self.transaction.load(Ordering::Relaxed) == 0
+            // The token callback is not kept.
+            && !matches!(self.config.credentials, Credentials::FederatedAuthentication { .. })
+            && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
+    }
 
-            if let Some(routing) = &info.routing {
-                redirections += 1;
-                if redirections > config.max_redirections {
-                    return Err(Error::Protocol(String::from("too many routing redirections")));
-                }
-                tracing::debug!(host = %routing.host, port = routing.port, "routed by the server");
-                config.host.clone_from(&routing.host);
-                config.port = Some(routing.port);
-                config.instance = None;
-                if let Some(database) = routing.database.as_ref().filter(|d| !d.is_empty()) {
-                    config.database = Some(database.clone());
-                }
-                continue;
+    /// Before a request: when the connection was closed while idle, opens a new one and restores the session
+    /// on it, if [`Client::is_recoverable`]. The request has not been sent, so it cannot run twice.
+    ///
+    /// A connection that failed while in use (an error the caller saw) is not recovered: the end of its last
+    /// response, which may change the session, could be missing.
+    pub(crate) async fn ensure_connected(&mut self) -> Result<()> {
+        if self.mux.is_some() || self.config.connect_retry_count == 0 || self.broken || self.has_pending_response() {
+            return Ok(());
+        }
+        if self.io.poll_idle() {
+            return Ok(());
+        }
+        self.broken = true;
+        if !self.is_recoverable() {
+            return Err(Error::Closed);
+        }
+        self.recover().await
+    }
+
+    async fn recover(&mut self) -> Result<()> {
+        let Some(recovery) = self.recovery.as_mut() else {
+            return Err(Error::Closed);
+        };
+        if self.reset_pending {
+            // The reset was not sent: the new session starts as the first one did.
+            recovery.reset();
+        }
+        let data = recovery.feature_data()?;
+        let mut last_error = Error::Closed;
+        for attempt in 0..self.config.connect_retry_count {
+            if attempt > 0 {
+                tokio::time::sleep(self.config.connect_retry_interval).await;
             }
-
-            let mut io = io;
-            let mux = if info.mars {
-                // SMP starts once the login completes ([MS-TDS] 3.2.5.7).
-                let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
-                io.transport = Transport::Mars(mux.open()?);
-                Some(mux)
-            } else {
-                None
+            tracing::debug!(attempt, host = %self.config.host, "reconnecting to recover the session");
+            let mut token_provider = no_token_provider;
+            let established = tokio::time::timeout(
+                self.config.connect_timeout,
+                establish(self.config.clone(), &mut token_provider, Some(&data)),
+            )
+            .await
+            .unwrap_or(Err(Error::Timeout));
+            let (io, info, config) = match established {
+                Ok(established) => established,
+                Err(error) => {
+                    tracing::debug!(%error, "reconnection failed");
+                    last_error = error;
+                    continue;
+                }
             };
+            if info.tds_version() != self.info.tds_version() {
+                // [MS-TDS] 2.2.6.4: the recovered connection must keep the TDS version.
+                return Err(Error::Protocol(String::from(
+                    "the server recovered the session with another TDS version",
+                )));
+            }
+            if info.feature(feature_id::SESSION_RECOVERY).is_none() {
+                self.recovery = None;
+            }
             let mut decoder = TokenDecoder::new(info.tds_version());
             decoder.set_data_classification_version(info.data_classification_version());
-            return Ok(Self {
-                io,
-                decoder,
-                reader: ResponseReader::default(),
-                database: info.database.clone(),
-                info,
-                config,
-                transaction: Arc::new(AtomicU64::new(0)),
-                reset_pending: false,
-                command_timeout: None,
-                attention_pending: false,
-                prepared: HashMap::new(),
-                pending_prepare: None,
-                mux,
-                broken: false,
-                writing: false,
-            });
+            self.io = io;
+            self.decoder = decoder;
+            self.reader = ResponseReader::default();
+            self.database = info.database.clone();
+            self.info = info;
+            self.config = config;
+            self.reset_pending = false;
+            self.attention_pending = false;
+            // Prepared statement handles do not survive: statements are prepared again.
+            self.prepared.clear();
+            self.pending_prepare = None;
+            self.broken = false;
+            self.writing = false;
+            self.reconnections += 1;
+            tracing::info!(reconnections = self.reconnections, "connection recovered");
+            return Ok(());
         }
+        Err(last_error)
     }
 
     /// Login information: server version, negotiated encryption, packet size, features.
@@ -234,6 +309,8 @@ impl Client {
             mux: Some(mux.clone()),
             broken: false,
             writing: false,
+            recovery: None,
+            reconnections: 0,
         })
     }
 
@@ -418,6 +495,7 @@ impl Client {
     /// Finishes reading any previous response, then sends a request message.
     pub(crate) async fn send_request(&mut self, ty: PacketType, payload: &[u8]) -> Result<()> {
         self.finish_response().await?;
+        self.ensure_connected().await?;
         self.pending_prepare = None;
         let status = if core::mem::take(&mut self.reset_pending) {
             PacketStatus::RESET_CONNECTION
@@ -559,6 +637,15 @@ impl Client {
     /// Tracks session state from a token; returns `false` for tokens consumed by the client (the handle of a
     /// `sp_prepexec`).
     fn on_token(&mut self, token: &Token) -> bool {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.on_token(token);
+        }
+        if let Token::Error(message) = token
+            && message.class >= 20
+        {
+            // The server ends the connection after a fatal error; it is not to be recovered.
+            self.broken = true;
+        }
         if let Token::ReturnValue(value) = token
             && let Some(pending) = &self.pending_prepare
             && let Some(prepared) = pending.handle_from(value)
@@ -587,12 +674,55 @@ impl Client {
     }
 }
 
+/// Connects and logs in, following routing redirections. Returns the configuration of the server finally
+/// reached.
+async fn establish<F, Fut>(
+    mut config: Config,
+    token_provider: &mut F,
+    recovery: Option<&[u8]>,
+) -> Result<(PacketIo, ConnectionResult, Config)>
+where
+    F: FnMut(FedAuthInfo) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let mut redirections = 0u8;
+    loop {
+        let port = match (config.port, &config.instance) {
+            (Some(port), _) => port,
+            (None, Some(instance)) => {
+                browser::resolve_instance_port(&config.host, instance, Duration::from_secs(5)).await?
+            }
+            (None, None) => DEFAULT_PORT,
+        };
+
+        tracing::debug!(host = %config.host, port, "connecting");
+        let tcp = net::connect(&config.host, port, config.multi_subnet_failover).await?;
+        let (io, info) = handshake(tcp, config.clone(), port, token_provider, recovery).await?;
+
+        let Some(routing) = &info.routing else {
+            return Ok((io, info, config));
+        };
+        redirections += 1;
+        if redirections > config.max_redirections {
+            return Err(Error::Protocol(String::from("too many routing redirections")));
+        }
+        tracing::debug!(host = %routing.host, port = routing.port, "routed by the server");
+        config.host.clone_from(&routing.host);
+        config.port = Some(routing.port);
+        config.instance = None;
+        if let Some(database) = routing.database.as_ref().filter(|d| !d.is_empty()) {
+            config.database = Some(database.clone());
+        }
+    }
+}
+
 /// Runs the connection sequence over a fresh TCP stream.
 async fn handshake<F, Fut>(
     tcp: TcpStream,
     config: Config,
     port: u16,
     token_provider: &mut F,
+    recovery: Option<&[u8]>,
 ) -> Result<(PacketIo, ConnectionResult)>
 where
     F: FnMut(FedAuthInfo) -> Fut,
@@ -611,6 +741,9 @@ where
 
     let host = config.host.clone();
     let mut connector = ClientConnector::new(config, host.clone(), port);
+    if let Some(data) = recovery {
+        connector = connector.with_session_recovery(data.to_vec());
+    }
     if connector.needs_canonical_host()
         && let Some(canonical) = crate::dns::canonical_host_name(&host).await
     {

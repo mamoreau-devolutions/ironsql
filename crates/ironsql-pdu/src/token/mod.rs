@@ -17,7 +17,7 @@ pub use login::{FeatureAck, FedAuthInfo, LoginAck, encode_feature_ext_ack};
 pub use message::ServerMessage;
 pub use other::{
     ColInfo, ColumnSensitivity, DataClassification, SensitivityLabel, SensitivityProperty, SessionState,
-    SessionStateEntry,
+    SessionStateEntry, decode_state_set, encode_state_set,
 };
 
 use crate::TdsVersion;
@@ -339,6 +339,18 @@ mod tests {
         };
         return_value.encode(&mut dst).unwrap();
         encode_sspi(&mut dst, &[9, 8, 7]).unwrap();
+        let session_state = SessionState {
+            sequence: 4,
+            recoverable: true,
+            entries: vec![
+                SessionStateEntry { id: 2, value: vec![1] },
+                SessionStateEntry {
+                    id: 3,
+                    value: vec![0xEE; 255],
+                },
+            ],
+        };
+        session_state.encode(&mut dst).unwrap();
         Done::default().encode_as(&mut dst, token_type::DONEPROC);
 
         let mut expected = vec![Token::LoginAck(login_ack)];
@@ -359,6 +371,7 @@ mod tests {
         expected.push(Token::ReturnStatus(-6));
         expected.push(Token::ReturnValue(Box::new(return_value)));
         expected.push(Token::Sspi(vec![9, 8, 7]));
+        expected.push(Token::SessionState(session_state));
         expected.push(Token::DoneProc(Done::default()));
         assert_eq!(decode_all(dst.as_slice()), expected);
     }

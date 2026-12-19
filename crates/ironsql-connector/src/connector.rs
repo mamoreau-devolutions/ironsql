@@ -139,6 +139,8 @@ pub struct ClientConnector {
     channel_binding: Option<Vec<u8>>,
     decoder: TokenDecoder,
     accumulated: Accumulated,
+    /// SESSIONRECOVERY data of the session to recover.
+    recovery: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -181,7 +183,19 @@ impl ClientConnector {
             channel_binding: None,
             decoder: TokenDecoder::new(TdsVersion::V7_4),
             accumulated: Accumulated::default(),
+            recovery: None,
         }
+    }
+
+    /// Logs in to recover the session of a dead connection, with the data of its [`SessionRecovery`]
+    /// ([`SessionRecovery::feature_data`]).
+    ///
+    /// [`SessionRecovery`]: crate::SessionRecovery
+    /// [`SessionRecovery::feature_data`]: crate::SessionRecovery::feature_data
+    #[must_use]
+    pub fn with_session_recovery(mut self, data: Vec<u8>) -> Self {
+        self.recovery = Some(data);
+        self
     }
 
     /// Sets the canonical (fully qualified) name of the server, resolved by the driver through DNS. The default
@@ -454,7 +468,9 @@ impl ClientConnector {
         }
 
         let features = config.features;
-        if features.session_recovery {
+        if let Some(data) = &self.recovery {
+            login.features.push(FeatureExt::SessionRecovery(data.clone()));
+        } else if features.session_recovery || config.connect_retry_count > 0 {
             login.features.push(FeatureExt::SessionRecovery(Vec::new()));
         }
         if features.utf8 {

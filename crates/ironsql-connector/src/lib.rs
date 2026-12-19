@@ -4,6 +4,7 @@ pub mod config;
 pub mod connector;
 mod error;
 pub mod mars;
+mod recovery;
 pub mod sspi_auth;
 #[cfg(windows)]
 mod system_sspi;
@@ -15,6 +16,7 @@ pub use config::{
 pub use connector::{ClientConnector, ConnectionResult, NegotiatedEncryption, OutgoingMessage, Step};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironsql_pdu as pdu;
+pub use recovery::SessionRecovery;
 pub use sspi;
 
 #[cfg(test)]

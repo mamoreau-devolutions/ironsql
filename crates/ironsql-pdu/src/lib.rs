@@ -6,6 +6,7 @@ pub mod login7;
 pub mod packet;
 pub mod prelogin;
 pub mod rpc;
+pub mod session_recovery;
 pub mod smp;
 pub mod sql_batch;
 pub mod string;

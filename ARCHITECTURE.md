@@ -48,6 +48,12 @@ both windows, validates received headers and decides when to acknowledge (after 
 without telling the peer). With MARS, PRELOGIN asks for it and SMP starts once the login completes: LOGIN7 and
 its response stay outside SMP (SQL Server drops a LOGIN7 sent in a session).
 
+`SessionRecovery` tracks what a connection needs to recover its session ([MS-TDS] 2.2.6.4): the database,
+collation, language and session state after login (the SESSIONRECOVERY acknowledgment), and their latest values
+from ENVCHANGE and SESSIONSTATE tokens. A reset acknowledgment brings it back to the state after login. Its
+`feature_data` is the LOGIN7 feature of a recovery login (`ClientConnector::with_session_recovery`): the initial
+set, then only what changed. It is recoverable while the server has marked every state recoverable.
+
 SSPI authentication (`Ntlm`, `Kerberos`, `Negotiate`) runs on a security library chosen per connection with
 `SspiCredentials::backend`: sspi-rs, or the system library (`system_sspi`, Windows SSPI through `windows-sys`;
 a GSSAPI backend would slot in there on other platforms). `Auto` picks the system library when no user name is
@@ -78,6 +84,15 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   that takes longer is cancelled. Cancellation sends an ATTENTION packet and reads until the DONE token with
   the `ATTN` flag. Prepared statements drain first, since the handle of a `sp_prepexec` follows its rows.
 - `ENVCHANGE` tokens keep the transaction descriptor (sent in `ALL_HEADERS`), database and packet size current.
+- Connection resiliency (`ConnectRetryCount`, default 1, as in SqlClient): before each request, an idle
+  connection is polled once without waiting. If the server closed it, the driver logs in again with the
+  session's recovery data (retrying after `ConnectRetryInterval`) and sends the request on the new connection.
+  The request was never sent, so it cannot run twice. There is no recovery inside a transaction, when the
+  server marked the state unrecoverable, on MARS, with a token callback, or after an error the caller saw (I/O
+  error, class 20+ error): the end of that response, which may change the session, could be missing.
+  Prepared statements are prepared again on the new connection.
+- `MultiSubnetFailover`: every address of the host is tried at once and the first TCP connection wins;
+  otherwise they are tried in turn.
 - `QueryStream`, `Row` with `FromSql`, `ToSql` parameters, `BulkInsert` with `BulkOptions`, SQL Browser lookup.
 - Prepared statements: `Client::prepare` only assigns an id. The first run on a connection is a `sp_prepexec`
   whose `@handle` output parameter is captured from the RETURNVALUE token (and hidden from the caller); later
@@ -115,6 +130,8 @@ A minimal server, to test clients without SQL Server. It does not run SQL: a `Ha
   against the next message, so an attention cancels a running handler or a `Reply::Delay`. The server keeps
   the session state that makes requests valid or not: transaction descriptors (error 3989), transaction
   manager requests, `RESETCONNECTION`, and prepared statement handles behind `sp_prepexec`/`sp_execute`.
+  With session recovery, state changes are reported in a SESSIONSTATE token placed right before the final DONE,
+  as [MS-TDS] 2.2.7.21 requires, and a recovery login restores the session the client sends.
 - TLS: `ironsql-tls`'s `server` feature (rustls only) accepts TLS 1.2 inside PRELOGIN, or TLS 1.3/1.2 with
   ALPN `tds/8.0` for strict encryption, and can drop TLS after a login-only handshake.
 

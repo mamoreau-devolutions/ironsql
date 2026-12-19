@@ -897,3 +897,220 @@ async fn concurrent_clients() {
         task.await.unwrap();
     }
 }
+
+/// Answers `USE <db>`, `SET X <n>` (session state 7), `UNSAFE` (unrecoverable state) and `STATE`
+/// (database, state 7, session id, whether the session was recovered).
+fn stateful() -> Mock {
+    Mock::new(|session, query| {
+        let sql = query.sql.as_str();
+        if let Some(database) = sql.strip_prefix("USE ") {
+            let old = session.database().to_owned();
+            return vec![
+                Reply::EnvChange(EnvChange::Database {
+                    old,
+                    new: database.to_owned(),
+                }),
+                Reply::Done,
+            ];
+        }
+        if let Some(n) = sql.strip_prefix("SET X ").and_then(|n| n.parse::<u8>().ok()) {
+            session.set_session_state(7, vec![n]);
+            return vec![Reply::Done];
+        }
+        match sql {
+            "UNSAFE" => {
+                session.set_recoverable(false);
+                vec![Reply::Done]
+            }
+            "STATE" => vec![Reply::rows(
+                &["db", "x", "spid", "recovered"],
+                vec![vec![
+                    SqlValue::from(session.database()),
+                    SqlValue::Int(session.session_state(7).map_or(-1, |v| i32::from(v[0]))),
+                    SqlValue::Int(i32::from(session.id())),
+                    SqlValue::Bit(session.recovered().is_some()),
+                ]],
+            )],
+            "SELECT @P1" => vec![Reply::scalar("", query.param("P1").cloned().unwrap_or(SqlValue::Null))],
+            _ => vec![Reply::Done],
+        }
+    })
+}
+
+async fn state(client: &mut Client) -> (String, i32, i32, bool) {
+    let row = client
+        .query("STATE", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        row.get::<String>("db").unwrap(),
+        row.get("x").unwrap(),
+        row.get("spid").unwrap(),
+        row.get("recovered").unwrap(),
+    )
+}
+
+/// Drops the server's connections and lets the client's runtime see them closed.
+async fn outage(server: &ServerHandle) {
+    server.drop_connections();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn reconnects_and_restores_the_session() {
+    let server = start(stateful()).await;
+    let mut client = connect(&server).await;
+    assert!(client.is_recoverable());
+    client.execute("USE inventory", &[]).await.unwrap();
+    client.execute("SET X 5", &[]).await.unwrap();
+    let statement = client.prepare("SELECT @P1");
+    client
+        .query_prepared(&statement, &[&1])
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let (database, x, spid, recovered) = state(&mut client).await;
+    assert_eq!((database.as_str(), x, recovered), ("inventory", 5, false));
+
+    outage(&server).await;
+    let (database, x, new_spid, recovered) = state(&mut client).await;
+    assert_eq!((database.as_str(), x, recovered), ("inventory", 5, true));
+    assert_ne!(new_spid, spid, "a new connection");
+    assert_eq!(client.reconnections(), 1);
+    assert_eq!(client.database(), Some("inventory"));
+
+    // Prepared statements are prepared again on the new connection.
+    outage(&server).await;
+    let row = client
+        .query_prepared(&statement, &[&2])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<i32>(0).unwrap(), 2);
+    assert_eq!(client.reconnections(), 2);
+
+    // Changes made on a recovered connection are recovered too.
+    client.execute("SET X 6", &[]).await.unwrap();
+    outage(&server).await;
+    let (database, x, _, _) = state(&mut client).await;
+    assert_eq!((database.as_str(), x), ("inventory", 6));
+}
+
+#[tokio::test]
+async fn reset_returns_to_the_initial_session() {
+    let server = start(stateful()).await;
+    let mut client = connect(&server).await;
+    client.execute("USE inventory", &[]).await.unwrap();
+    client.execute("SET X 5", &[]).await.unwrap();
+    client.reset_connection();
+    // State 7 is not part of the initial session.
+    let (database, x, _, _) = state(&mut client).await;
+    assert_eq!((database.as_str(), x), ("master", -1));
+
+    // A reset not sent yet when the connection dies: the recovered session is the initial one.
+    client.execute("USE inventory", &[]).await.unwrap();
+    client.execute("SET X 9", &[]).await.unwrap();
+    client.reset_connection();
+    outage(&server).await;
+    let (database, x, _, recovered) = state(&mut client).await;
+    assert_eq!((database.as_str(), x, recovered), ("master", -1, true));
+}
+
+#[tokio::test]
+async fn does_not_reconnect_when_unsafe() {
+    async fn fails_after_outage(server: &ServerHandle, client: &mut Client) {
+        outage(server).await;
+        let result = match client.query("STATE", &[]).await {
+            Ok(stream) => stream.into_results().await.map(drop),
+            Err(error) => Err(error),
+        };
+        assert!(result.is_err());
+        assert_eq!(client.reconnections(), 0);
+    }
+
+    let server = start(stateful()).await;
+
+    // An open transaction cannot be recovered.
+    let mut client = connect(&server).await;
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    assert!(!client.is_recoverable());
+    fails_after_outage(&server, &mut client).await;
+
+    // The server marked the session state unrecoverable.
+    let mut client = connect(&server).await;
+    client.execute("UNSAFE", &[]).await.unwrap();
+    assert!(!client.is_recoverable());
+    fails_after_outage(&server, &mut client).await;
+
+    // Reconnection turned off.
+    let mut config = config(&server, EncryptionMode::On);
+    config.connect_retry_count = 0;
+    let mut client = Client::connect(config).await.unwrap();
+    assert!(!client.is_recoverable());
+    fails_after_outage(&server, &mut client).await;
+
+    // A server without session recovery.
+    let old = start_with(stateful(), |c| c.acceptor.session_recovery = false).await;
+    let mut client = connect(&old).await;
+    assert!(!client.is_recoverable());
+    fails_after_outage(&old, &mut client).await;
+}
+
+#[tokio::test]
+async fn retries_the_reconnection() {
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&recoveries);
+    let handler = stateful().login(move |request| {
+        let recovering = request.login.features.iter().any(|feature| {
+            matches!(feature, ironsql_server::pdu::login7::FeatureExt::SessionRecovery(data) if !data.is_empty())
+        });
+        // The first recovery login fails, as if the server were still starting.
+        if recovering && seen.fetch_add(1, Ordering::Relaxed) == 0 {
+            return LoginDecision::Reject(message_with(18456, 14, "Login failed: server starting."));
+        }
+        LoginDecision::Accept
+    });
+    let server = start(handler).await;
+
+    let mut config = config(&server, EncryptionMode::On);
+    config.connect_retry_count = 2;
+    config.connect_retry_interval = Duration::from_millis(300);
+    let mut client = Client::connect(config.clone()).await.unwrap();
+    client.execute("SET X 3", &[]).await.unwrap();
+    outage(&server).await;
+    let started = std::time::Instant::now();
+    assert_eq!(state(&mut client).await.1, 3);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert_eq!(recoveries.load(Ordering::Relaxed), 2);
+
+    // One attempt only: the rejected recovery is the error.
+    recoveries.store(0, Ordering::Relaxed);
+    config.connect_retry_count = 1;
+    let mut client = Client::connect(config).await.unwrap();
+    outage(&server).await;
+    match client.query("STATE", &[]).await {
+        Err(Error::Connector(ConnectorError::Login(message))) => assert_eq!(message.number, 18456),
+        other => panic!("expected the recovery login to fail, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn multi_subnet_failover_connects() {
+    let server = start(numbers()).await;
+    let mut config = config(&server, EncryptionMode::On);
+    config
+        .set_server(&format!("localhost,{}", server.local_addr().port()))
+        .unwrap();
+    config.multi_subnet_failover = true;
+    let mut client = Client::connect(config).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 4").await, 4);
+}

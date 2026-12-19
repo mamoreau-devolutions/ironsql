@@ -1267,3 +1267,65 @@ async fn connection_pool() {
     pool.get().await.unwrap().discard();
     assert_eq!(pool.status().open, 0);
 }
+
+#[tokio::test]
+async fn connection_resiliency() {
+    let (Some(mut client), Some(mut admin)) = (connect().await, connect().await) else {
+        return;
+    };
+    assert!(client.is_recoverable(), "the server acknowledged session recovery");
+    client
+        .simple_query("USE tempdb; SET ANSI_NULLS OFF")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let spid: i16 = scalar(&mut client, "SELECT @@SPID").await;
+    // SPIDs are reused: the login time tells sessions apart.
+    const LOGIN_TIME: &str =
+        "SELECT CONVERT(varchar(30), login_time, 126) FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+    let login_time: String = scalar(&mut client, LOGIN_TIME).await;
+    assert!(client.is_recoverable());
+
+    // The session dies while idle, as in a failover: the next request runs on a new connection with the same
+    // database and SET options.
+    admin
+        .simple_query(&format!("KILL {spid}"))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = client
+        .query("SELECT DB_NAME(), CAST(SESSIONPROPERTY('ANSI_NULLS') AS int)", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<&str>(0).unwrap(), "tempdb");
+    assert_eq!(row.get::<i32>(1).unwrap(), 0, "ANSI_NULLS OFF was restored");
+    assert_eq!(client.reconnections(), 1);
+    assert_ne!(
+        scalar::<String>(&mut client, LOGIN_TIME).await,
+        login_time,
+        "a new session"
+    );
+
+    // An open transaction is lost with the connection: no recovery.
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    let spid: i16 = scalar(&mut client, "SELECT @@SPID").await;
+    admin
+        .simple_query(&format!("KILL {spid}"))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(client.simple_query("SELECT 1").await.is_err());
+    assert_eq!(client.reconnections(), 1);
+}

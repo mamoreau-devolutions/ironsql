@@ -11,7 +11,11 @@ it, without a SQL Server.
 - `Server`: a Tokio server that answers requests with a `Handler`. It handles transactions (transaction manager
   requests and the transaction descriptor of every request), `RESETCONNECTION`, `sp_executesql`, prepared
   statements (`sp_prepexec`, `sp_execute`, `sp_unprepare`) and attention signals itself. `Reply::Delay` and
-  `Reply::Close` inject delays and dropped connections in the middle of a response.
+  `Reply::Close` inject delays and dropped connections in the middle of a response;
+  `ServerHandle::drop_connections` drops every connection at once, as a failover would.
+- Session recovery: clients that ask for it get session state (`Session::set_session_state`) in SESSIONSTATE
+  tokens, and a recovery login restores the database, language and state they send back
+  (`Session::recovered`).
 
 It does not run SQL: the handler decides what each query returns.
 

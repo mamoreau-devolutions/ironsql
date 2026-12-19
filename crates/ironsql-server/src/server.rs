@@ -1,6 +1,6 @@
 //! A Tokio TDS server that answers requests with a [`Handler`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -11,13 +11,14 @@ use ironsql_pdu::headers::AllHeaders;
 use ironsql_pdu::login7::Login7;
 use ironsql_pdu::packet::{PacketStatus, PacketType};
 use ironsql_pdu::rpc::{ParamStatus, ProcId, RpcParam, RpcProc};
+use ironsql_pdu::session_recovery::SessionRecoveryFeature;
 use ironsql_pdu::tm::{TmRequest, TransactionManagerRequest};
-use ironsql_pdu::token::{ColumnFlags, EnvChange, ReturnValue, ReturnValueStatus};
+use ironsql_pdu::token::{ColumnFlags, EnvChange, ReturnValue, ReturnValueStatus, SessionState, SessionStateEntry};
 use ironsql_pdu::types::{SqlValue, param_type_info};
 use ironsql_tls::server::ServerTlsConfig;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::acceptor::{AcceptorConfig, LoginDecision, LoginInfo, LoginRequest, Message, ServerAcceptor, Step};
@@ -90,20 +91,113 @@ pub struct Session {
     resets: u32,
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
+    language: String,
+    /// Database after login, and after a reset.
+    initial_database: String,
+    /// Session state, reported with SESSIONSTATE when session recovery was negotiated.
+    initial_states: BTreeMap<u8, Vec<u8>>,
+    states: BTreeMap<u8, Vec<u8>>,
+    /// State ids changed since the last SESSIONSTATE.
+    changed: BTreeSet<u8>,
+    recoverable: bool,
+    state_sequence: u32,
 }
 
 impl Session {
-    fn new(id: u16, info: LoginInfo) -> Self {
+    fn new(id: u16, info: LoginInfo, initial_states: &[SessionStateEntry]) -> Self {
+        let to_map = |entries: &[SessionStateEntry]| {
+            entries
+                .iter()
+                .map(|entry| (entry.id, entry.value.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let (initial_states, states, initial_database) = match &info.recovered {
+            Some(recovered) => {
+                let initial = to_map(&recovered.initial.states);
+                let mut states = initial.clone();
+                states.extend(to_map(&recovered.to_be.states));
+                let database = recovered
+                    .initial
+                    .database
+                    .clone()
+                    .unwrap_or_else(|| info.database.clone());
+                (initial, states, database)
+            }
+            None if info.session_recovery => {
+                let initial = to_map(initial_states);
+                (initial.clone(), initial, info.database.clone())
+            }
+            None => (BTreeMap::new(), BTreeMap::new(), info.database.clone()),
+        };
         Self {
             id,
             database: info.database.clone(),
+            language: info.language.clone(),
+            initial_database,
             info,
             transaction: 0,
             next_transaction: u64::from(id) << 32,
             resets: 0,
             prepared: HashMap::new(),
             next_handle: 1,
+            initial_states,
+            states,
+            changed: BTreeSet::new(),
+            recoverable: true,
+            state_sequence: 0,
         }
+    }
+
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    /// The session this connection recovered, as the client sent it.
+    pub fn recovered(&self) -> Option<&SessionRecoveryFeature> {
+        self.info.recovered.as_deref()
+    }
+
+    /// A session state value (a SET option, say), as the server sends it to clients that support session
+    /// recovery. The values are opaque to clients.
+    pub fn session_state(&self, id: u8) -> Option<&[u8]> {
+        self.states.get(&id).map(Vec::as_slice)
+    }
+
+    /// Changes a session state value. Clients that negotiated session recovery are told at the end of the
+    /// response, and send it back to restore the session on a new connection.
+    pub fn set_session_state(&mut self, id: u8, value: Vec<u8>) {
+        self.states.insert(id, value);
+        self.changed.insert(id);
+    }
+
+    /// Marks the session state recoverable or not; clients do not recover an unrecoverable session.
+    pub fn set_recoverable(&mut self, recoverable: bool) {
+        self.recoverable = recoverable;
+        if self.changed.is_empty() {
+            // The status travels with state values: resend them.
+            self.changed.extend(self.states.keys().copied());
+        }
+    }
+
+    /// The SESSIONSTATE token for the changes since the last one.
+    fn take_state_update(&mut self) -> Option<SessionState> {
+        if !self.info.session_recovery || self.changed.is_empty() {
+            return None;
+        }
+        let entries = core::mem::take(&mut self.changed)
+            .into_iter()
+            .map(|id| SessionStateEntry {
+                id,
+                value: self.states.get(&id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        let sequence = self.state_sequence;
+        self.state_sequence = self.state_sequence.saturating_add(1);
+        Some(SessionState {
+            sequence,
+            recoverable: self.recoverable,
+            entries,
+        })
     }
 
     /// The session id (`@@SPID`).
@@ -150,9 +244,13 @@ impl Session {
 
     fn reset(&mut self) {
         self.transaction = 0;
-        self.database.clone_from(&self.info.database);
+        self.database.clone_from(&self.initial_database);
         self.prepared.clear();
         self.resets += 1;
+        // Both sides go back to the initial session state ([MS-TDS] 2.2.6.4).
+        self.states.clone_from(&self.initial_states);
+        self.changed.clear();
+        self.recoverable = true;
     }
 
     /// Tracks the session changes that replies announce.
@@ -160,6 +258,7 @@ impl Session {
         if let Reply::EnvChange(change) = reply {
             match change {
                 EnvChange::Database { new, .. } => self.database.clone_from(new),
+                EnvChange::Language { new, .. } => self.language.clone_from(new),
                 EnvChange::BeginTransaction(descriptor) => self.transaction = *descriptor,
                 EnvChange::CommitTransaction(_)
                 | EnvChange::RollbackTransaction(_)
@@ -210,6 +309,8 @@ pub struct Server<H> {
     listener: TcpListener,
     config: Arc<ServerConfig>,
     handler: Arc<H>,
+    /// Bumped to drop every open connection.
+    drop_connections: Arc<watch::Sender<u64>>,
 }
 
 impl<H: Handler> Server<H> {
@@ -218,6 +319,7 @@ impl<H: Handler> Server<H> {
             listener: TcpListener::bind(addr).await?,
             config: Arc::new(config),
             handler: Arc::new(handler),
+            drop_connections: Arc::new(watch::channel(0).0),
         })
     }
 
@@ -236,9 +338,15 @@ impl<H: Handler> Server<H> {
                     let id = next_id.fetch_add(1, Ordering::Relaxed);
                     let config = Arc::clone(&self.config);
                     let handler = Arc::clone(&self.handler);
+                    let mut dropped = self.drop_connections.subscribe();
                     connections.spawn(async move {
-                        if let Err(error) = serve(tcp, &config, &*handler, id).await {
-                            tracing::debug!(%peer, %error, "connection ended with an error");
+                        tokio::select! {
+                            served = serve(tcp, &config, &*handler, id) => {
+                                if let Err(error) = served {
+                                    tracing::debug!(%peer, %error, "connection ended with an error");
+                                }
+                            }
+                            _ = dropped.changed() => tracing::debug!(%peer, "connection dropped"),
                         }
                     });
                 }
@@ -250,10 +358,12 @@ impl<H: Handler> Server<H> {
     /// Runs the server in a task, until the handle is dropped.
     pub fn spawn(self) -> io::Result<ServerHandle> {
         let addr = self.local_addr()?;
+        let drop_connections = Arc::clone(&self.drop_connections);
         let task = tokio::spawn(self.run());
         Ok(ServerHandle {
             addr,
             task: task.abort_handle(),
+            drop_connections,
         })
     }
 }
@@ -263,9 +373,16 @@ impl<H: Handler> Server<H> {
 pub struct ServerHandle {
     addr: SocketAddr,
     task: AbortHandle,
+    drop_connections: Arc<watch::Sender<u64>>,
 }
 
 impl ServerHandle {
+    /// Closes every open connection at once, as a failover or a network outage would. The server keeps
+    /// accepting new ones.
+    pub fn drop_connections(&self) {
+        self.drop_connections.send_modify(|generation| *generation += 1);
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
@@ -347,7 +464,7 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: &H, i
     let reader = tokio::spawn(read_loop(read_half, tx));
     let _reader = AbortOnDrop(reader.abort_handle());
 
-    let mut session = Session::new(id, *info);
+    let mut session = Session::new(id, *info, &config.acceptor.initial_session_state);
     let mut output = Output {
         writer,
         stream: &mut write_half,
@@ -524,13 +641,21 @@ async fn handle_message<H: Handler>(
                 session.apply(&reply);
                 response.write(&reply)?;
             }
-            Item::EndCall(last) => response.end_call(last),
+            Item::EndCall(last) => {
+                if last && let Some(update) = session.take_state_update() {
+                    response.session_state(&update)?;
+                }
+                response.end_call(last);
+            }
         }
         if response.len() > STREAM_THRESHOLD {
             output.partial(&mut response).await?;
         }
     }
     if scope == Scope::Batch {
+        if let Some(update) = session.take_state_update() {
+            response.session_state(&update)?;
+        }
         response.end_batch();
     }
     output.finish(&mut response).await?;

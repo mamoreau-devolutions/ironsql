@@ -197,7 +197,8 @@ pub struct Features {
     pub vector: bool,
     /// Ask for data classification (sensitivity labels) metadata.
     pub data_classification: bool,
-    /// Ask for session recovery (connection resiliency) data.
+    /// Ask for session recovery data even without reconnection attempts ([`Config::connect_retry_count`] 0).
+    /// It is always requested when reconnection is on.
     pub session_recovery: bool,
 }
 
@@ -247,6 +248,14 @@ pub struct Config {
     /// Requests Multiple Active Result Sets: several requests in flight on one connection, each in its own
     /// [MC-SMP] session.
     pub mars: bool,
+    /// Reconnections attempted when a connection is found dead before a request, restoring its session
+    /// (connection resiliency, through the SESSIONRECOVERY feature). 0 turns reconnection off.
+    pub connect_retry_count: u8,
+    /// Delay between reconnection attempts, after the first one, which is immediate.
+    pub connect_retry_interval: Duration,
+    /// Tries every address of the host at once and keeps the first connection established, as for availability
+    /// group listeners spanning several subnets. Otherwise the addresses are tried one after another.
+    pub multi_subnet_failover: bool,
     pub features: Features,
 }
 
@@ -270,6 +279,9 @@ impl Default for Config {
             connect_timeout: Duration::from_secs(15),
             max_redirections: 5,
             mars: false,
+            connect_retry_count: 1,
+            connect_retry_interval: Duration::from_secs(10),
+            multi_subnet_failover: false,
             features: Features::default(),
         }
     }
@@ -295,7 +307,8 @@ impl Config {
     /// `Channel Binding`, `SSPI Library` (`auto`, `sspi-rs`, `system`), `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
     /// `Application Name`/`App`, `Workstation ID`/`WSID`, `Current Language`/`Language`, `Packet Size`,
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
-    /// `MultipleActiveResultSets`/`MARS Connection`.
+    /// `MultipleActiveResultSets`/`MARS Connection`, `ConnectRetryCount` (0 to 255), `ConnectRetryInterval`
+    /// (seconds, 1 to 60), `MultiSubnetFailover`.
     /// Unknown keys are ignored.
     pub fn from_connection_string(s: &str) -> ConnectorResult<Self> {
         let mut config = Self::default();
@@ -357,6 +370,22 @@ impl Config {
                     config.connect_timeout = Duration::from_secs(secs);
                 }
                 "accesstoken" => access_token = Some(value),
+                "connectretrycount" => {
+                    config.connect_retry_count = value.parse().map_err(|_| {
+                        ConnectorError::config(format!("invalid ConnectRetryCount `{value}` (0 to 255)"))
+                    })?;
+                }
+                "connectretryinterval" => {
+                    let secs = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|secs| (1..=60).contains(secs))
+                        .ok_or_else(|| {
+                            ConnectorError::config(format!("invalid ConnectRetryInterval `{value}` (1 to 60 seconds)"))
+                        })?;
+                    config.connect_retry_interval = Duration::from_secs(secs);
+                }
+                "multisubnetfailover" => config.multi_subnet_failover = parse_bool(&key, &value, false)?,
                 _ => tracing::debug!(key, "ignoring unknown connection string key"),
             }
         }

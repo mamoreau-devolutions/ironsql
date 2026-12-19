@@ -1,6 +1,6 @@
 //! ORDER, TABNAME, COLINFO, SESSIONSTATE and DATACLASSIFICATION.
 
-use ironsql_core::{DecodeResult, ReadCursor};
+use ironsql_core::{DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::string::{read_b_varchar, read_us_varchar};
 
@@ -83,26 +83,64 @@ impl SessionState {
         let mut body = src.split(len)?;
         let sequence = body.read_u32()?;
         let recoverable = body.read_u8()? & 0x01 != 0;
-        let mut entries = Vec::new();
-        while !body.is_empty() {
-            let id = body.read_u8()?;
-            let short = body.read_u8()?;
-            let value_len = if short == 0xFF {
-                usize::try_from(body.read_u32()?).unwrap_or(usize::MAX)
-            } else {
-                usize::from(short)
-            };
-            entries.push(SessionStateEntry {
-                id,
-                value: body.read_slice(value_len)?.to_vec(),
-            });
-        }
         Ok(Self {
             sequence,
             recoverable,
-            entries,
+            entries: decode_state_set(&mut body)?,
         })
     }
+
+    /// Writes the SESSIONSTATE token.
+    pub fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        dst.write_u8(super::token_type::SESSIONSTATE);
+        let start = dst.len();
+        dst.write_u32(0);
+        dst.write_u32(self.sequence);
+        dst.write_u8(u8::from(self.recoverable));
+        encode_state_set(dst, &self.entries)?;
+        let len = u32::try_from(dst.len() - start - 4)
+            .map_err(|_| EncodeError::invalid_field("SESSIONSTATE", "Length", "too long"))?;
+        dst.patch_u32(start, len);
+        Ok(())
+    }
+}
+
+/// Reads a `SessionStateDataSet`: entries up to the end of `src`.
+pub fn decode_state_set(src: &mut ReadCursor<'_>) -> DecodeResult<Vec<SessionStateEntry>> {
+    let mut entries = Vec::new();
+    while !src.is_empty() {
+        let id = src.read_u8()?;
+        let short = src.read_u8()?;
+        let value_len = if short == 0xFF {
+            usize::try_from(src.read_u32()?).unwrap_or(usize::MAX)
+        } else {
+            usize::from(short)
+        };
+        entries.push(SessionStateEntry {
+            id,
+            value: src.read_slice(value_len)?.to_vec(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Writes a `SessionStateDataSet`.
+pub fn encode_state_set(dst: &mut WriteBuf, entries: &[SessionStateEntry]) -> EncodeResult<()> {
+    for entry in entries {
+        dst.write_u8(entry.id);
+        match u8::try_from(entry.value.len()) {
+            Ok(len) if len < 0xFF => dst.write_u8(len),
+            _ => {
+                dst.write_u8(0xFF);
+                dst.write_u32(
+                    u32::try_from(entry.value.len())
+                        .map_err(|_| EncodeError::invalid_field("SessionStateData", "StateLen", "too long"))?,
+                );
+            }
+        }
+        dst.write_slice(&entry.value);
+    }
+    Ok(())
 }
 
 /// A sensitivity label or information type (name and identifier).

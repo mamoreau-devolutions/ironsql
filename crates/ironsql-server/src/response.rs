@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use ironsql_core::WriteBuf;
 use ironsql_pdu::token::{
-    ColumnMetadata, Done, DoneStatus, EnvChange, ReturnValue, ServerMessage, encode_colmetadata, encode_return_status,
-    encode_row, token_type,
+    ColumnMetadata, Done, DoneStatus, EnvChange, ReturnValue, ServerMessage, SessionState, encode_colmetadata,
+    encode_return_status, encode_row, token_type,
 };
 use ironsql_pdu::types::{SqlValue, TypeInfo, param_type_info};
 
@@ -207,6 +207,26 @@ impl ResponseWriter {
         }
         .encode_as(&mut self.buf, token_type::DONEPROC);
         self.last_done = None;
+    }
+
+    /// Writes a SESSIONSTATE token where [MS-TDS] 2.2.7.21 wants it, right before the final DONE: call it before
+    /// [`ResponseWriter::end_batch`] or the last [`ResponseWriter::end_call`].
+    pub fn session_state(&mut self, state: &SessionState) -> Result<()> {
+        let mut token = WriteBuf::new();
+        state.encode(&mut token)?;
+        let token = token.into_inner();
+        match self.last_done {
+            // In a batch, the last DONE becomes the final one: the token goes before it.
+            Some(status_offset) if self.scope == Scope::Batch => {
+                let start = status_offset - 1;
+                let mut bytes = core::mem::take(&mut self.buf).into_inner();
+                bytes.splice(start..start, token.iter().copied());
+                self.buf = WriteBuf::from_vec(bytes);
+                self.last_done = Some(status_offset + token.len());
+            }
+            _ => self.buf.write_slice(&token),
+        }
+        Ok(())
     }
 
     /// Ends a batch: the last DONE loses its `MORE` flag, or a final DONE is added.

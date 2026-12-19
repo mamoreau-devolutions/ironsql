@@ -67,6 +67,8 @@ impl Client {
         let declarations = declarations(&values);
         // The handle of the previous run comes after its rows: read it before deciding to prepare again.
         self.finish_response().await?;
+        // A recovered connection has none of the old handles.
+        self.ensure_connected().await?;
 
         let mut calls = Vec::with_capacity(2);
         let prepared = self.prepared_handle(statement.id).cloned();

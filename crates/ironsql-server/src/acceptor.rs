@@ -6,13 +6,14 @@ use std::fmt;
 
 use ironsql_core::{Decode as _, ReadCursor, WriteBuf, decode_exact, encode_vec};
 use ironsql_pdu::TdsVersion;
-use ironsql_pdu::login7::{Login7, feature_id};
+use ironsql_pdu::login7::{FeatureExt, Login7, feature_id};
 use ironsql_pdu::packet::PacketType;
 use ironsql_pdu::prelogin::{Encryption, PreLogin, PreloginVersion};
+use ironsql_pdu::session_recovery::SessionRecoveryFeature;
 use ironsql_pdu::string::decode_utf16;
 use ironsql_pdu::token::{
-    Done, DoneStatus, EnvChange, FeatureAck, FedAuthInfo, LoginAck, RoutingInfo, ServerMessage, encode_feature_ext_ack,
-    encode_sspi,
+    Done, DoneStatus, EnvChange, FeatureAck, FedAuthInfo, LoginAck, RoutingInfo, ServerMessage, SessionStateEntry,
+    encode_feature_ext_ack, encode_sspi, encode_state_set,
 };
 use ironsql_pdu::types::Collation;
 
@@ -61,6 +62,10 @@ pub struct AcceptorConfig {
     pub collation: Collation,
     /// Database used when the login names none.
     pub default_database: String,
+    /// Acknowledge the SESSIONRECOVERY feature, and accept recovery logins.
+    pub session_recovery: bool,
+    /// The session state sent to clients that ask for session recovery.
+    pub initial_session_state: Vec<SessionStateEntry>,
 }
 
 impl Default for AcceptorConfig {
@@ -84,6 +89,8 @@ impl Default for AcceptorConfig {
             },
             collation: Collation::default(),
             default_database: String::from("master"),
+            session_recovery: true,
+            initial_session_state: vec![SessionStateEntry { id: 0, value: vec![0] }],
         }
     }
 }
@@ -147,8 +154,13 @@ pub struct LoginInfo {
     pub encryption: NegotiatedEncryption,
     pub packet_size: u32,
     pub database: String,
+    pub language: String,
     pub tds_version: TdsVersion,
     pub mars: bool,
+    /// Session recovery was negotiated: the server tracks and reports session state.
+    pub session_recovery: bool,
+    /// The session this login recovers, sent by the client (initial state, then the state to restore).
+    pub recovered: Option<Box<SessionRecoveryFeature>>,
 }
 
 /// What the driver does next.
@@ -233,6 +245,18 @@ impl ServerAcceptor {
             return Err(Error::Protocol(String::from("no login decision was requested")));
         };
         let LoginRequest { login, credentials } = *request;
+        let decision = match (decision, self.recovery_request(&login)) {
+            (LoginDecision::Accept, Err(error)) => LoginDecision::Reject(ServerMessage {
+                number: 18456,
+                state: 1,
+                class: 14,
+                message: format!("Login failed: invalid session recovery data ({error})."),
+                server: self.config.server_name.clone(),
+                procedure: String::new(),
+                line: 1,
+            }),
+            (decision, _) => decision,
+        };
         match decision {
             LoginDecision::Accept => {
                 let info = self.login_info(login, credentials);
@@ -352,7 +376,7 @@ impl ServerAcceptor {
             .features
             .iter()
             .find_map(|feature| match feature {
-                ironsql_pdu::login7::FeatureExt::Unknown { id, data } if *id == feature_id::FED_AUTH => Some(data),
+                FeatureExt::Unknown { id, data } if *id == feature_id::FED_AUTH => Some(data),
                 _ => None,
             })
             .cloned();
@@ -399,16 +423,53 @@ impl ServerAcceptor {
         self.state = State::WaitDecision(request);
     }
 
+    /// `Ok(None)` without session recovery, `Ok(Some(None))` for a new session, `Ok(Some(Some(_)))` for a
+    /// recovery.
+    #[expect(clippy::option_option, reason = "three outcomes, private")]
+    fn recovery_request(&self, login: &Login7) -> Result<Option<Option<Box<SessionRecoveryFeature>>>> {
+        if !self.config.session_recovery {
+            return Ok(None);
+        }
+        let Some(data) = login.features.iter().find_map(|feature| match feature {
+            FeatureExt::SessionRecovery(data) => Some(data),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        if data.is_empty() {
+            return Ok(Some(None));
+        }
+        let mut cursor = ReadCursor::new(data);
+        let recovered = SessionRecoveryFeature::decode(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err(Error::Protocol(String::from("trailing session recovery data")));
+        }
+        Ok(Some(Some(Box::new(recovered))))
+    }
+
     fn login_info(&self, login: Box<Login7>, credentials: LoginCredentials) -> LoginInfo {
         let packet_size = match login.packet_size {
             0 => 4096,
             requested => requested.clamp(512, self.config.max_packet_size),
         };
-        let database = if login.database.is_empty() {
-            self.config.default_database.clone()
-        } else {
-            login.database.clone()
+        // Validated in `decide`.
+        let recovery = self.recovery_request(&login).ok().flatten();
+        let recovered = recovery.clone().flatten();
+        let restored = |pick: fn(&SessionRecoveryFeature) -> (&Option<String>, &Option<String>)| {
+            recovered.as_deref().and_then(|r| {
+                let (to_be, initial) = pick(r);
+                to_be.clone().or_else(|| initial.clone())
+            })
         };
+        let database = restored(|r| (&r.to_be.database, &r.initial.database)).unwrap_or_else(|| {
+            if login.database.is_empty() {
+                self.config.default_database.clone()
+            } else {
+                login.database.clone()
+            }
+        });
+        let language =
+            restored(|r| (&r.to_be.language, &r.initial.language)).unwrap_or_else(|| String::from("us_english"));
         // TDS 8.0 clients may send 8.0 (to be ignored); answer with what they can read.
         let tds_version = if login.tds_version == TdsVersion::V8_0 || login.tds_version >= TdsVersion::V7_4 {
             TdsVersion::V7_4
@@ -421,8 +482,11 @@ impl ServerAcceptor {
             encryption: self.encryption,
             packet_size,
             database,
+            language,
             tds_version,
             mars: self.mars,
+            session_recovery: recovery.is_some(),
+            recovered,
         }
     }
 
@@ -452,7 +516,7 @@ impl ServerAcceptor {
             .encode(&mut dst)?;
             EnvChange::Language {
                 old: String::new(),
-                new: String::from("us_english"),
+                new: info.language.clone(),
             }
             .encode(&mut dst)?;
         }
@@ -473,7 +537,20 @@ impl ServerAcceptor {
                 new: info.packet_size,
             }
             .encode(&mut dst)?;
-            let acks = feature_acks(&info.login);
+            let mut acks = feature_acks(&info.login);
+            if info.session_recovery {
+                // The initial state of the session: for a recovery, the one the client sent.
+                let initial = info
+                    .recovered
+                    .as_ref()
+                    .map_or(&self.config.initial_session_state, |r| &r.initial.states);
+                let mut data = WriteBuf::new();
+                encode_state_set(&mut data, initial)?;
+                acks.push(FeatureAck {
+                    id: feature_id::SESSION_RECOVERY,
+                    data: data.into_inner(),
+                });
+            }
             if !acks.is_empty() {
                 encode_feature_ext_ack(&mut dst, &acks)?;
             }
@@ -489,7 +566,7 @@ fn feature_acks(login: &Login7) -> Vec<FeatureAck> {
         .features
         .iter()
         .filter_map(|feature| {
-            let ironsql_pdu::login7::FeatureExt::Unknown { id, .. } = feature else {
+            let FeatureExt::Unknown { id, .. } = feature else {
                 return None;
             };
             let data = match *id {
