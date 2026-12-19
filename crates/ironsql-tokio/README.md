@@ -7,5 +7,6 @@ Asynchronous SQL Server client built on [Tokio], the sans-I/O `ironsql-connector
 - Queries with parameters (`sp_executesql`), multiple result sets, stored procedures with output parameters
 - Transactions (transaction manager requests), attention/cancellation and timeouts
 - Bulk insert, table-valued parameters, routing (Azure SQL gateway, read-only routing), SQL Browser
+- MARS sessions (`Client::new_session`) and connection pooling (`Pool`)
 
 [Tokio]: https://tokio.rs

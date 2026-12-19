@@ -114,6 +114,18 @@ pub(crate) struct PacketIo {
 }
 
 impl PacketIo {
+    /// Checks, without waiting, that an idle connection is still open. No data is expected on it, so data or the
+    /// end of the stream both mean the connection is unusable (the server closed it, or broke the protocol).
+    pub(crate) fn poll_idle(&mut self) -> bool {
+        if self.header_filled > 0 || self.body_remaining.is_some() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(&mut self.transport).poll_read(&mut cx, &mut buf).is_pending()
+    }
+
     pub(crate) fn new(stream: TcpStream) -> Self {
         Self::with_transport(Transport::Plain(stream), ironsql_pdu::packet::DEFAULT_PACKET_SIZE)
     }

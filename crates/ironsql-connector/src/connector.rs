@@ -360,6 +360,20 @@ impl ClientConnector {
         }
     }
 
+    /// SPNs to try, in order: the configured one, or `MSSQLSvc/<host>:<port>` then, for a named instance,
+    /// `MSSQLSvc/<host>:<instance>` (registered instead of the port when the instance uses dynamic ports).
+    fn default_spns(&self, credentials: &crate::SspiCredentials) -> Vec<String> {
+        if let Some(spn) = &credentials.spn {
+            return vec![spn.clone()];
+        }
+        let host = self.canonical_host.as_ref().unwrap_or(&self.host);
+        let mut spns = vec![format!("MSSQLSvc/{host}:{}", self.port)];
+        if let Some(instance) = &self.config.instance {
+            spns.push(format!("MSSQLSvc/{host}:{instance}"));
+        }
+        spns
+    }
+
     fn send_login(&mut self) -> ConnectorResult<(State, Step)> {
         let config = &self.config;
         let mut login = Login7 {
@@ -394,23 +408,35 @@ impl ClientConnector {
                 login.password.clone_from(password);
             }
             Credentials::Sspi(credentials) => {
-                let spn = credentials.spn.clone().unwrap_or_else(|| {
-                    format!(
-                        "MSSQLSvc/{}:{}",
-                        self.canonical_host.as_ref().unwrap_or(&self.host),
-                        self.port
-                    )
-                });
-                let mut session =
-                    SspiSession::new(credentials, spn, &config.workstation_id, Arc::clone(&self.network))?;
-                if credentials.channel_binding
-                    && let Some(hash) = &self.channel_binding
-                {
-                    session.set_channel_binding(hash);
+                let mut spns = self.default_spns(credentials).into_iter().peekable();
+                loop {
+                    let Some(spn) = spns.next() else {
+                        return Err(ConnectorError::InvalidState("no SPN to authenticate to"));
+                    };
+                    let mut session = SspiSession::new(
+                        credentials,
+                        spn.clone(),
+                        &config.workstation_id,
+                        Arc::clone(&self.network),
+                    )?;
+                    if credentials.channel_binding
+                        && let Some(hash) = &self.channel_binding
+                    {
+                        session.set_channel_binding(hash);
+                    }
+                    match session.step(None) {
+                        Ok(output) => {
+                            login.sspi = output.token;
+                            self.sspi = Some(session);
+                            break;
+                        }
+                        // Kerberos fails locally (the KDC has no such principal), so another form can be tried.
+                        Err(error) if error.is_unknown_target() && spns.peek().is_some() => {
+                            tracing::debug!(%spn, %error, "SPN unknown to the KDC, trying the next form");
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                let output = session.step(None)?;
-                login.sspi = output.token;
-                self.sspi = Some(session);
             }
             Credentials::AccessToken(token) => {
                 login.features.push(FeatureExt::FedAuth(FedAuth::SecurityToken {
@@ -602,6 +628,26 @@ fn client_version() -> PreloginVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spn_forms() {
+        let sspi = |spn: Option<&str>| crate::SspiCredentials {
+            spn: spn.map(str::to_owned),
+            ..crate::SspiCredentials::default()
+        };
+        let mut config = Config::new();
+        config.set_server(r"db\SALES").unwrap();
+        let connector =
+            ClientConnector::new(config, String::from("db"), 49152).with_canonical_host(String::from("db.example.com"));
+        assert_eq!(
+            connector.default_spns(&sspi(None)),
+            ["MSSQLSvc/db.example.com:49152", "MSSQLSvc/db.example.com:SALES"]
+        );
+        assert_eq!(connector.default_spns(&sspi(Some("HOST/db"))), ["HOST/db"]);
+
+        let connector = ClientConnector::new(Config::new(), String::from("db"), 1433);
+        assert_eq!(connector.default_spns(&sspi(None)), ["MSSQLSvc/db:1433"]);
+    }
 
     #[test]
     fn encryption_table() {

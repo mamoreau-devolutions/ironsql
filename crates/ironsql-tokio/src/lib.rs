@@ -7,6 +7,7 @@ mod dns;
 mod error;
 mod mars;
 mod params;
+mod pool;
 mod prepared;
 mod row;
 mod stream;
@@ -28,6 +29,7 @@ pub use ironsql_pdu::types::{
     TypeLength, Vector,
 };
 pub use params::ToSql;
+pub use pool::{Pool, PoolOptions, PoolStatus, PooledClient};
 pub use prepared::Statement;
 pub use row::{ColumnIndex, FromSql, Row};
 pub use stream::{DoneInfo, ExecuteResult, ProcedureOutput, QueryItem, QueryStream};

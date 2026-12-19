@@ -10,6 +10,7 @@ mod system_sspi;
 
 pub use config::{
     ApplicationIntent, Config, Credentials, EncryptionMode, Features, SspiBackend, SspiCredentials, SspiPackage,
+    connection_string_pairs,
 };
 pub use connector::{ClientConnector, ConnectionResult, NegotiatedEncryption, OutgoingMessage, Step};
 pub use error::{ConnectorError, ConnectorResult};

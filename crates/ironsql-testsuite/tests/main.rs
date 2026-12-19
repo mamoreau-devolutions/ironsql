@@ -11,8 +11,8 @@ use ironsql_tokio::pdu::rpc::ProcId;
 use ironsql_tokio::pdu::types::DataType;
 use ironsql_tokio::{
     BulkOptions, Client, Config, Credentials, Date, DateTime2, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SortOrder, SqlValue, SspiBackend,
-    SspiCredentials, SspiPackage, TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
+    NegotiatedEncryption, ParamValue, Pool, PoolOptions, QueryItem, RpcCall, RpcParam, RpcProc, SortOrder, SqlValue,
+    SspiBackend, SspiCredentials, SspiPackage, TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
 };
 
 const DEFAULT_PASSWORD: &str = "IronSql!Passw0rd";
@@ -1144,4 +1144,126 @@ async fn mars_sessions() {
     let client = client_or_skip!();
     assert!(!client.is_mars());
     assert!(matches!(client.new_session(), Err(Error::Usage(_))));
+}
+
+#[tokio::test]
+async fn connection_pool() {
+    let Some(config) = config(EncryptionMode::On) else {
+        return;
+    };
+    let options = PoolOptions {
+        max_size: 3,
+        checkout_timeout: Duration::from_millis(500),
+        ..PoolOptions::default()
+    };
+    let pool = Pool::new(config, options);
+
+    // Session state does not leak to the next user of a connection.
+    let mut first = pool.get().await.unwrap();
+    let spid: i16 = scalar(&mut first, "SELECT @@SPID").await;
+    first
+        .simple_query("CREATE TABLE #pooled (n int); SET CONTEXT_INFO 0x01; BEGIN TRANSACTION")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    assert_eq!(scalar::<i32>(&mut first, "SELECT @@TRANCOUNT").await, 1);
+    drop(first);
+    assert_eq!(pool.status().idle, 1);
+
+    let mut second = pool.get().await.unwrap();
+    assert_eq!(
+        scalar::<i16>(&mut second, "SELECT @@SPID").await,
+        spid,
+        "the connection is reused"
+    );
+    assert_eq!(scalar::<i32>(&mut second, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(
+        scalar::<i32>(
+            &mut second,
+            "SELECT CASE WHEN OBJECT_ID('tempdb..#pooled') IS NULL THEN 1 ELSE 0 END"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar::<i32>(&mut second, "SELECT CASE WHEN CONTEXT_INFO() IS NULL THEN 1 ELSE 0 END").await,
+        1
+    );
+    // Transactions still work after the reset.
+    second.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    assert_eq!(scalar::<i32>(&mut second, "SELECT @@TRANCOUNT").await, 1);
+    second.commit().await.unwrap();
+
+    // A response left unread is cancelled before the connection is handed out again.
+    {
+        let mut stream = second
+            .simple_query("SELECT TOP (50000) a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b")
+            .await
+            .unwrap();
+        assert!(stream.next_row().await.unwrap().is_some());
+    }
+    drop(second);
+    let mut third = pool.get().await.unwrap();
+    assert_eq!(scalar::<i32>(&mut third, "SELECT 42").await, 42);
+
+    // At most max_size connections: the next caller waits, then times out.
+    let mut held = vec![third, pool.get().await.unwrap(), pool.get().await.unwrap()];
+    assert_eq!(pool.status().open, 3);
+    assert!(matches!(pool.get().await, Err(Error::Timeout)));
+    let waiter = tokio::spawn({
+        let pool = pool.clone();
+        async move { scalar::<i32>(&mut pool.get().await.unwrap(), "SELECT 7").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    held.pop();
+    assert_eq!(waiter.await.unwrap(), 7);
+    drop(held);
+
+    // Many tasks share the connections.
+    let tasks = (0..16)
+        .map(|n| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                for _ in 0..5 {
+                    let mut client = pool.get().await.unwrap();
+                    let value: i32 = scalar(&mut client, &format!("SELECT {n}")).await;
+                    assert_eq!(value, n);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert!(pool.status().open <= 3);
+
+    // A connection the server closed is not handed out.
+    let mut victim = pool.get().await.unwrap();
+    let victim_spid: i16 = scalar(&mut victim, "SELECT @@SPID").await;
+    drop(victim);
+    let mut killer = connect().await.unwrap();
+    killer
+        .simple_query(&format!("KILL {victim_spid}"))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        let mut client = pool.get().await.unwrap();
+        assert_ne!(scalar::<i16>(&mut client, "SELECT @@SPID").await, victim_spid);
+    }
+
+    // Detached and discarded connections leave the pool.
+    pool.clear();
+    let client = pool.get().await.unwrap();
+    assert_eq!(pool.status().open, 1);
+    let mut detached = client.detach();
+    assert_eq!(pool.status().open, 0);
+    assert_eq!(scalar::<i32>(&mut detached, "SELECT 1").await, 1);
+    pool.get().await.unwrap().discard();
+    assert_eq!(pool.status().open, 0);
 }

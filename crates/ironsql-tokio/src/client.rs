@@ -66,6 +66,10 @@ pub struct Client {
     pending_prepare: Option<PendingPrepare>,
     /// The multiplexed connection, when MARS is enabled.
     mux: Option<Mux>,
+    /// An I/O, framing or decoding error left the connection unusable.
+    broken: bool,
+    /// A message is being written: if that is abandoned (the future dropped), the stream is out of step.
+    writing: bool,
 }
 
 /// Token provider used when the configuration does not need one.
@@ -160,6 +164,8 @@ impl Client {
                 prepared: HashMap::new(),
                 pending_prepare: None,
                 mux,
+                broken: false,
+                writing: false,
             });
         }
     }
@@ -226,6 +232,8 @@ impl Client {
             prepared: HashMap::new(),
             pending_prepare: None,
             mux: Some(mux.clone()),
+            broken: false,
+            writing: false,
         })
     }
 
@@ -243,6 +251,14 @@ impl Client {
     pub fn reset_connection(&mut self) {
         self.reset_pending = true;
         self.prepared.clear();
+        // The reset ends any transaction, so the next request must not name it.
+        self.transaction.store(0, Ordering::Relaxed);
+    }
+
+    /// `true` while a response has not been read to its end (a dropped `QueryStream`, or a cancellation not
+    /// yet acknowledged).
+    pub(crate) fn has_pending_response(&self) -> bool {
+        self.reader.active || self.attention_pending
     }
 
     /// Runs a batch without parameters. The batch may contain several statements and return several result sets.
@@ -350,6 +366,41 @@ impl Client {
         QueryStream::new(self).into_execute_result().await.map(|_| ())
     }
 
+    /// `true` once the connection can no longer be used: an I/O, framing or decoding error happened, or a request
+    /// was abandoned while it was being written. Such a connection must be dropped.
+    pub fn is_broken(&self) -> bool {
+        self.broken || self.writing
+    }
+
+    /// Records whether `result` leaves the connection unusable.
+    fn track<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result
+            && matches!(
+                error,
+                Error::Io(_) | Error::Closed | Error::Decode(_) | Error::Protocol(_)
+            )
+        {
+            self.broken = true;
+        }
+        result
+    }
+
+    /// Checks, without waiting, that the server has not closed an idle connection.
+    pub(crate) fn check_idle_alive(&mut self) -> bool {
+        if self.is_broken() {
+            return false;
+        }
+        if self.has_pending_response() {
+            // Data is expected: the caller cancels the response, which tells.
+            return true;
+        }
+        let alive = self.io.poll_idle();
+        if !alive {
+            self.broken = true;
+        }
+        alive
+    }
+
     /// Closes the connection.
     pub async fn close(mut self) -> Result<()> {
         self.io.transport.shutdown().await?;
@@ -373,14 +424,21 @@ impl Client {
         } else {
             PacketStatus::empty()
         };
-        self.io.send(ty, payload, status).await?;
+        self.writing = true;
+        let sent = self.io.send(ty, payload, status).await;
+        self.writing = false;
+        self.track(sent)?;
         self.reader.start();
         Ok(())
     }
 
     /// Sends the start of a message (packets without EOM) for streamed requests such as bulk load.
     pub(crate) async fn send_partial(&mut self, ty: PacketType, payload: &[u8], last: bool) -> Result<()> {
-        self.io.send_packets(ty, payload, last).await?;
+        self.writing = true;
+        let sent = self.io.send_packets(ty, payload, last).await;
+        // A streamed message stays incomplete until its last packet.
+        self.writing = !last;
+        self.track(sent)?;
         if last {
             self.reader.start();
         }
@@ -402,7 +460,10 @@ impl Client {
             return Ok(());
         }
         if !self.attention_pending {
-            self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await?;
+            self.writing = true;
+            let sent = self.io.send(PacketType::Attention, &[], PacketStatus::empty()).await;
+            self.writing = false;
+            self.track(sent)?;
             self.attention_pending = true;
         }
         self.wait_attention_ack().await
@@ -447,6 +508,7 @@ impl Client {
                     Err(e) if e.is_incomplete() && !reader.eom => {}
                     Err(e) => {
                         reader.active = false;
+                        self.broken = true;
                         return Err(e.into());
                     }
                 }
@@ -467,7 +529,13 @@ impl Client {
         }
         let target = (reader.buf.len() * 2).max(reader.buf.len() + 1);
         while reader.buf.len() < target && !reader.eom {
-            let header = self.io.read_packet(&mut reader.buf).await?;
+            let header = match self.io.read_packet(&mut reader.buf).await {
+                Ok(header) => header,
+                Err(error) => {
+                    self.broken = true;
+                    return Err(error);
+                }
+            };
             if header.is_end_of_message() {
                 reader.eom = true;
             }

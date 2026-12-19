@@ -38,6 +38,21 @@ impl ConnectorError {
     pub(crate) fn config(reason: impl Into<String>) -> Self {
         Self::Config(reason.into())
     }
+
+    /// `true` when the security library reports that the KDC does not know the SPN.
+    pub fn is_unknown_target(&self) -> bool {
+        /// `SEC_E_TARGET_UNKNOWN`.
+        const TARGET_UNKNOWN: i32 = 0x8009_0303_u32.cast_signed();
+        match self {
+            // sspi-rs maps KDC_ERR_S_PRINCIPAL_UNKNOWN to this kind.
+            Self::Sspi(error) => matches!(
+                error.error_type,
+                sspi::ErrorKind::TargetUnknown | sspi::ErrorKind::UnknownCredentials
+            ),
+            Self::SystemSspi { status, .. } => *status == TARGET_UNKNOWN,
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for ConnectorError {

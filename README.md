@@ -16,7 +16,10 @@ sans-I/O, and the I/O layer is a thin driver on top.
   TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
   also log in as the current user), with `SSPI Library=sspi-rs|system|auto`. The default SPN uses the
-  server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers
+  server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers; Kerberos falls back to
+  `MSSQLSvc/<fqdn>:<instance>` for named instances
+- **Connection pooling**: `Pool` hands out connections (`Max Pool Size`, `Connection Lifetime`, idle timeout,
+  optional checkout test), resets their session state between users and drops broken ones
 - **MARS** (Multiple Active Result Sets, [MC-SMP]): with `MultipleActiveResultSets=true`,
   `Client::new_session` opens more sessions on the connection, each running its own requests concurrently
   (sharing the server process and the transaction), with SMP flow control
@@ -72,6 +75,26 @@ for row in &rows {
 client.begin_transaction(IsolationLevel::ReadCommitted).await?;
 client.execute("UPDATE users SET seen = 1 WHERE id = @P1", &[&42i32]).await?;
 client.commit().await?;
+# Ok(())
+# }
+```
+
+With a pool (the connection goes back to the pool when `client` is dropped):
+
+```rust,no_run
+use ironsql::tokio::Pool;
+
+# async fn example() -> ironsql::tokio::Result<()> {
+let pool = Pool::from_connection_string("Server=db.example.com;Integrated Security=true;Max Pool Size=20")?;
+let mut client = pool.get().await?;
+let count: i32 = client
+    .query("SELECT COUNT(*) FROM users", &[])
+    .await?
+    .into_row()
+    .await?
+    .map(|row| row.get(0))
+    .transpose()?
+    .unwrap_or(0);
 # Ok(())
 # }
 ```

@@ -86,7 +86,16 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   each `Client` session keeps the ordinary TDS framing; a full send window parks the writer until an ACK or DATA
   widens it. Sessions share the transaction descriptor. The connection lives while any session or handle does.
 - SPNs: for SSPI logins without an explicit SPN, the driver resolves the canonical host name
-  (`getaddrinfo` with `AI_CANONNAME`) and hands it to the connector, which stays free of I/O.
+  (`getaddrinfo` with `AI_CANONNAME`) and hands it to the connector, which stays free of I/O. For a named
+  instance the connector tries `MSSQLSvc/<host>:<port>`, then `MSSQLSvc/<host>:<instance>` if the KDC does not
+  know the first; Kerberos fails locally in that case, so no round trip to the server is lost.
+- Pool: a semaphore limits the connections handed out; idle connections are kept in a LIFO stack, and the count
+  of open connections is reserved under the same lock, so it never exceeds `max_size`. A returned connection gets
+  `RESETCONNECTION` on its next request (which also forgets its transaction descriptor and prepared handles). On
+  checkout, an idle connection is polled once without waiting: data or end of stream means the server closed it.
+  A response left unread is cancelled with an attention. `Client` marks itself broken on I/O, framing or
+  decoding errors, and when a request is abandoned halfway through its write (the future dropped), so the pool
+  drops it.
 
 ## Fuzzing
 
