@@ -11,13 +11,16 @@ sans-I/O, and the I/O layer is a thin driver on top.
   Server Browser ([MC-SQLR]), ADO.NET-style connection strings
 - **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
   validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`
-- **TLS backends**: [rustls] with the `aws-lc-rs` provider (default, no `ring`) or `native-tls` (SChannel on Windows)
+- **TLS backends**: [rustls] 0.23.48 or newer with the `aws-lc-rs` provider (default, no `ring`), which prefers
+  the post-quantum `X25519MLKEM768` key exchange, or `native-tls` (SChannel on Windows)
 - **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional
   TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
   also log in as the current user), with `SSPI Library=sspi-rs|system|auto`. The default SPN uses the
   server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers; Kerberos falls back to
-  `MSSQLSvc/<fqdn>:<instance>` for named instances
+  `MSSQLSvc/<fqdn>:<instance>` for named instances. With sspi-rs, Kerberos reaches the KDC over TCP, UDP or a
+  KDC proxy ([MS-KKDCP], `KDC Proxy=https://gateway.example.com/KdcProxy`, with an optional
+  `KDC Proxy Certificate` for a private CA)
 - **Connection resiliency**: a connection the server closed while idle (failover, network outage, idle
   timeout) is replaced before the next request, with its database, language and SET options restored through
   session recovery (`ConnectRetryCount`, `ConnectRetryInterval`); `MultiSubnetFailover` connects to every
@@ -142,7 +145,6 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
   SQL Server 2025 accepts both.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
-- Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
 
 ## License
 
@@ -150,6 +152,7 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 option.
 
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 [MC-SQLR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/
 [MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/
 [IronRDP]: https://github.com/Devolutions/IronRDP

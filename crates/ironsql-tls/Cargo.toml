@@ -16,7 +16,7 @@ doctest = false
 
 [features]
 default = ["rustls"]
-rustls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
+rustls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 native-tls = ["dep:tokio-native-tls", "dep:native-tls"]
 # Server side of the handshake (rustls), used by ironsql-server.
 server = ["rustls"]
@@ -24,7 +24,11 @@ server = ["rustls"]
 [dependencies]
 ironsql-pdu = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] } # public
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true } # public
+# 0.23.48 deprecates the ring provider and always prefers the post-quantum X25519MLKEM768 key exchange.
+# aws-lc-rs is the crypto provider; ring is never used. `prefer-post-quantum` is a no-op since 0.23.48, but
+# kept so tools that check for it are satisfied.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12", "logging"], optional = true } # public
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true } # public
 rustls-native-certs = { version = "0.8", optional = true }
 tokio-native-tls = { version = "0.3", optional = true } # public
 native-tls = { version = "0.2", features = ["alpn"], optional = true }

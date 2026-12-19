@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ironsql_connector::config::DEFAULT_PORT;
 use ironsql_connector::{
-    ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, Step,
+    ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, SspiCredentials, Step,
 };
 use ironsql_core::{ReadCursor, encode_vec};
 use ironsql_pdu::headers::AllHeaders;
@@ -739,8 +739,17 @@ where
         alpn_tds8: config.encryption == EncryptionMode::Strict,
     };
 
+    let kdc_proxy_ca = match &config.credentials {
+        Credentials::Sspi(SspiCredentials {
+            kdc_proxy_certificate: Some(path),
+            ..
+        }) => Some(tokio::fs::read(path).await?),
+        _ => None,
+    };
+
     let host = config.host.clone();
-    let mut connector = ClientConnector::new(config, host.clone(), port);
+    let mut connector = ClientConnector::new(config, host.clone(), port)
+        .with_network_client(Arc::new(crate::kdc_proxy::KdcNetworkClient::new(kdc_proxy_ca)));
     if let Some(data) = recovery {
         connector = connector.with_session_recovery(data.to_vec());
     }

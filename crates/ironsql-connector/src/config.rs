@@ -111,8 +111,13 @@ pub struct SspiCredentials {
     pub password: String,
     /// NetBIOS domain name, when not part of `username`.
     pub domain: Option<String>,
-    /// KDC address, such as `tcp://dc.example.com:88`. When missing, the KDC is discovered.
+    /// KDC address, such as `tcp://dc.example.com:88`, or a KDC proxy (MS-KKDCP) such as
+    /// `https://gateway.example.com/KdcProxy`. When missing, the KDC is discovered. sspi-rs only: the system
+    /// library uses the machine's Kerberos configuration.
     pub kdc_url: Option<String>,
+    /// Extra trusted certificate (path to a PEM or DER file) for an `https://` KDC proxy, such as a private CA.
+    /// The system's trusted roots are always used.
+    pub kdc_proxy_certificate: Option<String>,
     /// Service principal name. Defaults to `MSSQLSvc/<host>:<port>`, with the canonical (fully qualified) host
     /// name when the driver resolved it (see [`crate::ClientConnector::with_canonical_host`]). For a named
     /// instance, `MSSQLSvc/<host>:<instance>` is tried next when the KDC does not know the first (Kerberos only:
@@ -131,6 +136,7 @@ impl fmt::Debug for SspiCredentials {
             .field("password", &"***")
             .field("domain", &self.domain)
             .field("kdc_url", &self.kdc_url)
+            .field("kdc_proxy_certificate", &self.kdc_proxy_certificate)
             .field("spn", &self.spn)
             .field("channel_binding", &self.channel_binding)
             .finish()
@@ -303,7 +309,8 @@ impl Config {
     ///
     /// Recognized keys (case-insensitive): `Server`/`Data Source`/`Address`/`Addr`/`Network Address`,
     /// `Database`/`Initial Catalog`, `User Id`/`UID`/`User`, `Password`/`PWD`,
-    /// `Integrated Security`/`Trusted_Connection`, `Authentication`, `Domain`, `KDC`, `Server SPN`,
+    /// `Integrated Security`/`Trusted_Connection`, `Authentication`, `Domain`, `KDC`/`KDC URL`/`KDC Proxy`
+    /// (`tcp://`, `udp://`, or a KDC proxy at `https://`), `KDC Proxy Certificate`, `Server SPN`,
     /// `Channel Binding`, `SSPI Library` (`auto`, `sspi-rs`, `system`), `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
     /// `Application Name`/`App`, `Workstation ID`/`WSID`, `Current Language`/`Language`, `Packet Size`,
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
@@ -318,6 +325,7 @@ impl Config {
         let mut authentication = None;
         let mut domain = None;
         let mut kdc_url = None;
+        let mut kdc_proxy_certificate = None;
         let mut spn = None;
         let mut channel_binding = false;
         let mut backend = SspiBackend::default();
@@ -337,7 +345,8 @@ impl Config {
                 "integratedsecurity" | "trusted_connection" => integrated = parse_bool(&key, &value, true)?,
                 "authentication" => authentication = Some(value),
                 "domain" => domain = Some(value),
-                "kdc" | "kdcurl" => kdc_url = Some(value),
+                "kdc" | "kdcurl" | "kdcproxy" | "kdcproxyurl" => kdc_url = Some(value),
+                "kdcproxycertificate" => kdc_proxy_certificate = Some(value),
                 "serverspn" | "spn" => spn = Some(value),
                 "channelbinding" => channel_binding = parse_bool(&key, &value, false)?,
                 "sspilibrary" | "sspibackend" | "sspiprovider" => backend = value.parse()?,
@@ -413,6 +422,7 @@ impl Config {
                 password: password.unwrap_or_default(),
                 domain,
                 kdc_url,
+                kdc_proxy_certificate,
                 spn,
                 channel_binding,
             })
@@ -602,6 +612,22 @@ mod tests {
             Credentials::Sspi(sspi) => {
                 assert_eq!(sspi.package, SspiPackage::Ntlm);
                 assert_eq!(sspi.username, "CONTOSO\\alice");
+            }
+            other => panic!("unexpected credentials {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_kdc_proxy() {
+        let config = Config::from_connection_string(
+            "Server=db;Authentication=Kerberos;User Id=alice@CONTOSO.COM;Password=x;\
+             KDC Proxy=https://gw.contoso.com/KdcProxy;KDC Proxy Certificate=C:\\ca.pem",
+        )
+        .expect("valid connection string");
+        match config.credentials {
+            Credentials::Sspi(sspi) => {
+                assert_eq!(sspi.kdc_url.as_deref(), Some("https://gw.contoso.com/KdcProxy"));
+                assert_eq!(sspi.kdc_proxy_certificate.as_deref(), Some("C:\\ca.pem"));
             }
             other => panic!("unexpected credentials {other:?}"),
         }

@@ -61,7 +61,10 @@ given. The Windows backend shares one credentials handle between the contexts of
 credentials while another context of the same user is between rounds makes that context fail. The first token
 is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final server token that needs no answer
 (Kerberos AP-REP, SPNEGO accept-completed) is followed by LOGINACK without anything from the client. Kerberos may need the KDC: `KdcClient` talks to it with blocking
-`std::net` I/O, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`).
+`std::net` I/O, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`). The
+Tokio driver hands sspi-rs its own network client, which adds KDC proxies ([MS-KKDCP]): sspi-rs wraps each
+Kerberos message in a `KDC-PROXY-MESSAGE`, and the client POSTs it (`application/kerberos`) over HTTP or HTTPS
+on the runtime, waiting for the reply on the blocking thread; `tcp://` and `udp://` go to `KdcClient`.
 
 ## ironsql-tls
 
@@ -70,7 +73,8 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   transparent, and for login-only encryption the transport can be taken back out of the TLS stream.
 - The TDS 7.x handshake is limited to TLS 1.2: SQL Server keeps wrapping TLS 1.3 post-handshake messages in
   PRELOGIN packets. TLS 1.3 is offered with TDS 8.0.
-- rustls (aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
+- rustls (0.23.48 or newer, aws-lc-rs provider with post-quantum `X25519MLKEM768` key exchange first, no
+  `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
   (certificate parsing and hashing with [picky], which sspi-rs already uses).
 
 ## ironsql-tokio
@@ -144,3 +148,4 @@ mutates the corpus in `fuzz/corpus`, recorded from SQL Server by the testsuite's
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [picky]: https://github.com/Devolutions/picky-rs
 [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

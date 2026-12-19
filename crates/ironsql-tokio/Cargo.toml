@@ -35,6 +35,9 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+# HTTPS KDC proxy tests: a TLS server and its certificate.
+ironsql-tls = { workspace = true, features = ["server"] }
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
 [lints]
 workspace = true

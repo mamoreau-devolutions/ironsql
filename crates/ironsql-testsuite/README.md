@@ -22,7 +22,11 @@ Environment variables:
 - `IRONSQL_TEST_SPN`: service principal name for Kerberos (default: `MSSQLSvc/<canonical host name>:port`)
 - `IRONSQL_TEST_SSPI_LIBRARY`: `auto` (default), `sspi-rs` or `system` (Windows SSPI); the
   `integrated_authentication` test runs both libraries regardless
-- `IRONSQL_TEST_KDC`: KDC URL such as `tcp://dc.example.com:88` (default: discovered through DNS)
+- `IRONSQL_TEST_KDC`: KDC URL such as `tcp://dc.example.com:88` or a KDC proxy (default: discovered through
+  DNS)
+- `IRONSQL_TEST_KDC_CA`: extra trusted certificate of an `https://` KDC proxy
+- `IRONSQL_TEST_KDC_FORWARD`: where the `kerberos_through_kdc_proxy` test's local KDC proxy forwards to
+  (default: `<realm of IRONSQL_TEST_USERNAME>:88`); that test runs with `IRONSQL_TEST_AUTH=kerberos`
 - `IRONSQL_TEST_STRICT`: run the TDS 8.0 strict encryption test (SQL Server 2022 Linux containers do not
   support it; the 2025 image and SQL Server 2022 on Windows do)
 - `IRONSQL_TEST_CA`: CA certificate of the server (default: `testsuite/certs/ca.crt`), or `none`;

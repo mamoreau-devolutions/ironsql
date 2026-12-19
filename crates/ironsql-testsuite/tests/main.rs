@@ -70,6 +70,7 @@ fn credentials() -> Credentials {
             password: password(),
             domain: None,
             kdc_url: env("IRONSQL_TEST_KDC"),
+            kdc_proxy_certificate: env("IRONSQL_TEST_KDC_CA"),
             spn: env("IRONSQL_TEST_SPN"),
             channel_binding: false,
         }),
@@ -93,6 +94,112 @@ fn credentials_connection_string() -> String {
         }
     }
     out
+}
+
+/// A KDC proxy (MS-KKDCP) over plain HTTP that forwards to the realm's KDC over TCP; returns its URL and the
+/// number of requests it served.
+async fn kdc_proxy(kdc: String) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use picky_krb::messages::KdcProxyMessage;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/KdcProxy", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&served);
+    tokio::spawn(async move {
+        loop {
+            let (mut http, _) = listener.accept().await.unwrap();
+            let kdc = kdc.clone();
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_len, body_len) = loop {
+                    let n = http.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "request cut short");
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        assert!(head.starts_with("post /kdcproxy "), "{head}");
+                        assert!(head.contains("content-type: application/kerberos"), "{head}");
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .unwrap()
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap();
+                        break (end + 4, len);
+                    }
+                };
+                while request.len() < head_len + body_len {
+                    let n = http.read(&mut buf).await.unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let message = KdcProxyMessage::from_raw(&request[head_len..]).unwrap();
+                assert!(message.target_domain.0.is_some(), "the realm is named");
+
+                // The Kerberos message keeps its TCP length prefix, and so does the reply.
+                let mut tcp = tokio::net::TcpStream::connect(&kdc).await.unwrap();
+                tcp.write_all(&message.kerb_message.0.0).await.unwrap();
+                let mut len = [0u8; 4];
+                tcp.read_exact(&mut len).await.unwrap();
+                let mut reply = len.to_vec();
+                reply.resize(4 + usize::try_from(u32::from_be_bytes(len)).unwrap(), 0);
+                tcp.read_exact(&mut reply[4..]).await.unwrap();
+
+                let body = KdcProxyMessage::from_raw_kerb_message(&reply)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/kerberos\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                http.write_all(head.as_bytes()).await.unwrap();
+                http.write_all(&body).await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (url, served)
+}
+
+#[tokio::test]
+async fn kerberos_through_kdc_proxy() {
+    if sspi_package() != Some(SspiPackage::Kerberos) {
+        eprintln!("IRONSQL_TEST_AUTH is not kerberos: skipping");
+        return;
+    }
+    let Some(mut config) = config(EncryptionMode::On) else {
+        return;
+    };
+    let user = username();
+    let Some((_, realm)) = user.split_once('@') else {
+        eprintln!("IRONSQL_TEST_USERNAME is not a UPN: skipping");
+        return;
+    };
+    let kdc = env("IRONSQL_TEST_KDC_FORWARD").unwrap_or_else(|| format!("{realm}:88"));
+    let (url, served) = kdc_proxy(kdc).await;
+    if let Credentials::Sspi(sspi) = &mut config.credentials {
+        // The proxy is a sspi-rs feature; the system library uses the machine's Kerberos settings.
+        sspi.backend = SspiBackend::Portable;
+        sspi.kdc_url = Some(url);
+    }
+    let mut client = Client::connect(config).await.unwrap();
+    let scheme: String = scalar(
+        &mut client,
+        "SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+    )
+    .await;
+    assert_eq!(scheme, "KERBEROS");
+    // AS-REQ (twice with pre-authentication) and TGS-REQ.
+    let served = served.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(served >= 2, "{served} KDC proxy requests");
+    eprintln!("Kerberos through the KDC proxy: {served} requests");
 }
 
 fn config(encryption: EncryptionMode) -> Option<Config> {

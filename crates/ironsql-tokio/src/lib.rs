@@ -5,6 +5,7 @@ mod bulk;
 mod client;
 mod dns;
 mod error;
+mod kdc_proxy;
 mod mars;
 mod net;
 mod params;

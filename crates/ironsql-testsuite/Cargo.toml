@@ -17,6 +17,8 @@ ironsql-tokio = { workspace = true, features = ["rustls"] }
 ironsql-server = { workspace = true }
 # Same version as sspi, which already brings it in: test certificates.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+# Same version as sspi: the KDC proxy messages of the KDC proxy test.
+picky-krb = "0.13"
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
 tracing-subscriber.workspace = true
 

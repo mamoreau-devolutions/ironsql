@@ -36,12 +36,12 @@ mod backend {
     use std::io;
     use std::sync::Arc;
 
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
     use tokio::io::{AsyncRead, AsyncWrite};
-    use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
-    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
     use crate::{PreloginFramed, TDS8_ALPN, TlsOptions};
 
@@ -72,7 +72,7 @@ mod backend {
         Arc::new(aws_lc_rs::default_provider())
     }
 
-    fn client_config(options: &TlsOptions, prelogin_wrapped: bool) -> io::Result<ClientConfig> {
+    pub(crate) fn client_config(options: &TlsOptions, prelogin_wrapped: bool) -> io::Result<ClientConfig> {
         let provider = provider();
         // TLS 1.3 is only used with TDS 8.0: in TDS 7.x the server keeps wrapping post-handshake messages
         // (session tickets) in PRELOGIN packets, so the PRELOGIN-wrapped handshake is limited to TLS 1.2.
@@ -297,6 +297,21 @@ mod tests {
     use picky::x509::name::DirectoryName;
 
     use super::*;
+
+    /// Post-quantum key exchange comes first (rustls 0.23.48+ with aws-lc-rs), in both TDS 7.x and 8.0 handshakes.
+    #[cfg(feature = "rustls")]
+    #[test]
+    fn prefers_post_quantum_key_exchange() {
+        for prelogin_wrapped in [false, true] {
+            let options = TlsOptions {
+                server_name: String::from("localhost"),
+                ..TlsOptions::default()
+            };
+            let config = backend::client_config(&options, prelogin_wrapped).unwrap();
+            let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+            assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
+        }
+    }
 
     fn certificate(key: &PrivateKey, signature: SignatureAlgorithm) -> Vec<u8> {
         CertificateBuilder::new()

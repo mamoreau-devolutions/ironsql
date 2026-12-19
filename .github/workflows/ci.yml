@@ -47,7 +47,7 @@ jobs:
       - name: Check that ring is not built
         shell: bash
         run: |
-          if cargo tree --workspace --all-features --target all -e normal,build --prefix none --locked | grep -E '^ring v'; then
+          if cargo tree --workspace --all-features --target all -e normal,build,dev --prefix none --locked | grep -E '^ring v'; then
             echo "::error::ring must not be part of the dependency graph"
             exit 1
           fi
