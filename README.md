@@ -84,7 +84,8 @@ IRONSQL_TEST_SERVER=localhost,14330 cargo test -p ironsql-testsuite
 ```
 
 SQL Server 2022 Linux containers do not accept TDS 8.0 strict encryption; to test it, use the 2025 image
-(`MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2025-latest`) and set `IRONSQL_TEST_STRICT=1`.
+(`MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2025-latest`) and set `IRONSQL_TEST_STRICT=1`. The same suite
+runs against a domain-joined Windows SQL Server with NTLM, Kerberos or Negotiate (`IRONSQL_TEST_AUTH`).
 See [the testsuite README](crates/ironsql-testsuite/README.md).
 
 ## Known limitations

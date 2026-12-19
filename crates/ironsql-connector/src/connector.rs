@@ -494,6 +494,11 @@ impl ClientConnector {
                 .as_mut()
                 .ok_or_else(|| ConnectorError::protocol("unexpected SSPI token"))?;
             let output = session.step(Some(&token))?;
+            if output.token.is_empty() {
+                // The server sent its final token (such as a Kerberos AP-REP) on its own; LOGINACK follows without
+                // anything from the client. An empty SSPI message would make the server drop the connection.
+                return Ok((State::WaitLoginResponse, Step::Receive));
+            }
             return Ok((
                 State::WaitLoginResponse,
                 Step::Send(OutgoingMessage {

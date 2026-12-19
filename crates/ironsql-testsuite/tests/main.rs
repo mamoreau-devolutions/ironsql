@@ -11,8 +11,8 @@ use ironsql_tokio::pdu::rpc::ProcId;
 use ironsql_tokio::pdu::types::DataType;
 use ironsql_tokio::{
     Client, Config, Credentials, Date, DateTime2, Decimal, EncryptionMode, Error, Guid, IsolationLevel,
-    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SqlValue, TableValuedParameter, Time,
-    TvpColumn, TypeInfo, TypeLength,
+    NegotiatedEncryption, ParamValue, QueryItem, RpcCall, RpcParam, RpcProc, SqlValue, SspiCredentials, SspiPackage,
+    TableValuedParameter, Time, TvpColumn, TypeInfo, TypeLength,
 };
 
 const DEFAULT_PASSWORD: &str = "IronSql!Passw0rd";
@@ -21,11 +21,70 @@ fn server() -> Option<String> {
     std::env::var("IRONSQL_TEST_SERVER").ok()
 }
 
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 fn ca_path() -> Option<PathBuf> {
-    let path = std::env::var("IRONSQL_TEST_CA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/certs/ca.crt"));
+    let path = match env("IRONSQL_TEST_CA") {
+        Some(v) if v.eq_ignore_ascii_case("none") => return None,
+        Some(v) => PathBuf::from(v),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testsuite/certs/ca.crt"),
+    };
     path.exists().then_some(path)
+}
+
+fn username() -> String {
+    env("IRONSQL_TEST_USERNAME").unwrap_or_else(|| String::from("sa"))
+}
+
+fn password() -> String {
+    env("IRONSQL_TEST_PASSWORD").unwrap_or_else(|| DEFAULT_PASSWORD.to_owned())
+}
+
+/// The Windows authentication package selected by `IRONSQL_TEST_AUTH`, or `None` for a SQL Server login.
+fn sspi_package() -> Option<SspiPackage> {
+    match env("IRONSQL_TEST_AUTH")?.to_ascii_lowercase().as_str() {
+        "sql" => None,
+        "ntlm" => Some(SspiPackage::Ntlm),
+        "kerberos" => Some(SspiPackage::Kerberos),
+        "negotiate" => Some(SspiPackage::Negotiate),
+        other => panic!("unknown IRONSQL_TEST_AUTH `{other}`"),
+    }
+}
+
+fn credentials() -> Credentials {
+    match sspi_package() {
+        None => Credentials::SqlServer {
+            username: username(),
+            password: password(),
+        },
+        Some(package) => Credentials::Sspi(SspiCredentials {
+            package,
+            username: username(),
+            password: password(),
+            domain: None,
+            kdc_url: env("IRONSQL_TEST_KDC"),
+            spn: env("IRONSQL_TEST_SPN"),
+            channel_binding: false,
+        }),
+    }
+}
+
+/// The credentials as connection string keys.
+fn credentials_connection_string() -> String {
+    let quote = |v: String| format!("\"{}\"", v.replace('"', "\"\""));
+    let mut out = format!("User ID={};Password={}", quote(username()), quote(password()));
+    if let Some(package) = sspi_package() {
+        out.push_str(&format!(";Authentication={package:?}"));
+        if let Some(spn) = env("IRONSQL_TEST_SPN") {
+            out.push_str(&format!(";Server SPN={spn}"));
+        }
+        if let Some(kdc) = env("IRONSQL_TEST_KDC") {
+            out.push_str(&format!(";KDC={kdc}"));
+        }
+    }
+    out
 }
 
 fn config(encryption: EncryptionMode) -> Option<Config> {
@@ -40,10 +99,7 @@ fn config(encryption: EncryptionMode) -> Option<Config> {
 
     let mut config = Config::new();
     config.set_server(&server).unwrap();
-    config.credentials = Credentials::SqlServer {
-        username: String::from("sa"),
-        password: std::env::var("IRONSQL_TEST_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_owned()),
-    };
+    config.credentials = credentials();
     config.encryption = encryption;
     config.trust_server_certificate = true;
     config.application_name = String::from("ironsql-testsuite");
@@ -93,22 +149,21 @@ async fn encryption_modes() {
 }
 
 #[tokio::test]
-async fn strict_encryption_with_certificate_validation() {
-    // SQL Server 2022 Linux containers do not accept TDS 8.0; the 2025 image does.
-    if !std::env::var("IRONSQL_TEST_STRICT").is_ok_and(|v| !v.is_empty() && v != "0") {
+async fn strict_encryption() {
+    // SQL Server 2022 Linux containers do not accept TDS 8.0; the 2025 image and SQL Server 2022 on Windows do.
+    if env("IRONSQL_TEST_STRICT").is_none_or(|v| v == "0") {
         eprintln!("IRONSQL_TEST_STRICT is not set: skipping");
         return;
     }
-    let Some(ca) = ca_path() else {
-        eprintln!("no CA certificate: skipping");
-        return;
-    };
     let Some(mut config) = config(EncryptionMode::Strict) else {
         return;
     };
-    config.trust_server_certificate = false;
-    config.server_certificate = Some(ca.to_string_lossy().into_owned());
-    config.host_name_in_certificate = Some(String::from("localhost"));
+    let ca = ca_path();
+    if let Some(ca) = &ca {
+        config.trust_server_certificate = false;
+        config.server_certificate = Some(ca.to_string_lossy().into_owned());
+        config.host_name_in_certificate = Some(String::from("localhost"));
+    }
 
     let mut client = Client::connect(config.clone()).await.unwrap();
     assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
@@ -125,6 +180,10 @@ async fn strict_encryption_with_certificate_validation() {
         .unwrap();
     assert_eq!(row.get::<&str>(1).unwrap(), "TRUE");
 
+    if ca.is_none() {
+        eprintln!("no CA certificate: skipping certificate validation");
+        return;
+    }
     // The certificate does not match another name.
     config.host_name_in_certificate = Some(String::from("not-the-server.example.com"));
     assert!(Client::connect(config).await.is_err());
@@ -165,9 +224,9 @@ async fn login_failure() {
 #[tokio::test]
 async fn connection_string() {
     let Some(server) = server() else { return };
-    let password = std::env::var("IRONSQL_TEST_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_owned());
+    let credentials = credentials_connection_string();
     let mut client = Client::connect_str(&format!(
-        "Server=tcp:{server};Database=tempdb;User ID=sa;Password=\"{password}\";Encrypt=Optional;TrustServerCertificate=true;Packet Size=8000;Application Name=cs-test"
+        "Server=tcp:{server};Database=tempdb;{credentials};Encrypt=Optional;TrustServerCertificate=true;Packet Size=8000;Application Name=cs-test"
     ))
     .await
     .unwrap();
@@ -696,4 +755,44 @@ async fn json_and_vector_types() {
         vec![1.0, 2.5, -3.0]
     );
     assert_eq!(row.get::<ironsql_tokio::Vector>(2).unwrap().values, vec![0.25, 4.0]);
+}
+
+#[tokio::test]
+async fn integrated_authentication() {
+    let Some(package) = sspi_package() else {
+        eprintln!("IRONSQL_TEST_AUTH does not select Windows authentication: skipping");
+        return;
+    };
+    for (encryption, channel_binding) in [
+        (EncryptionMode::On, false),
+        (EncryptionMode::On, true),
+        (EncryptionMode::Off, false),
+    ] {
+        let Some(mut config) = config(encryption) else { return };
+        if let Credentials::Sspi(sspi) = &mut config.credentials {
+            sspi.channel_binding = channel_binding;
+        }
+        let mut client = Client::connect(config).await.unwrap();
+        let row = client
+            .query(
+                "SELECT auth_scheme, SUSER_SNAME() FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        let scheme: &str = row.get(0).unwrap();
+        match package {
+            SspiPackage::Ntlm => assert_eq!(scheme, "NTLM"),
+            SspiPackage::Kerberos => assert_eq!(scheme, "KERBEROS"),
+            SspiPackage::Negotiate => assert!(matches!(scheme, "NTLM" | "KERBEROS"), "{scheme}"),
+        }
+        eprintln!(
+            "{encryption:?} channel_binding={channel_binding}: {scheme} as {}",
+            row.get::<&str>(1).unwrap()
+        );
+    }
 }

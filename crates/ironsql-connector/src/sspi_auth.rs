@@ -9,7 +9,9 @@ use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::NetworkClient;
+use sspi::ntlm::NtlmConfig;
 use sspi::{
     AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials, DataRepresentation, Kerberos,
     KerberosConfig, Negotiate, NegotiateConfig, NetworkProtocol, NetworkRequest, Ntlm, SecurityBuffer, SecurityStatus,
@@ -107,8 +109,14 @@ impl SspiSession {
                 Provider::Kerberos(Box::new(Context { provider, credentials }))
             }
             SspiPackage::Negotiate => {
+                // Without an explicit KDC, start from NTLM: sspi-rs switches to Kerberos when it discovers a KDC for
+                // the user's realm. Starting from Kerberos would fail without falling back once the server answered.
+                let protocol_config: Box<dyn ProtocolConfig> = match &credentials.kdc_url {
+                    Some(_) => Box::new(kerberos_config()),
+                    None => Box::new(NtlmConfig::new(client_computer_name.to_owned())),
+                };
                 let config = NegotiateConfig::new(
-                    Box::new(kerberos_config()),
+                    protocol_config,
                     Some(String::from("kerberos,ntlm")),
                     client_computer_name.to_owned(),
                 );
@@ -196,10 +204,8 @@ where
             .initialize_security_context()
             .with_credentials_handle(&mut ctx.credentials)
             .with_context_requirements(
-                ClientRequestFlags::ALLOCATE_MEMORY
-                    | ClientRequestFlags::MUTUAL_AUTH
-                    | ClientRequestFlags::INTEGRITY
-                    | ClientRequestFlags::USE_SESSION_KEY,
+                // No USE_SESSION_KEY: sspi-rs would start Kerberos user-to-user, which SQL Server rejects.
+                ClientRequestFlags::ALLOCATE_MEMORY | ClientRequestFlags::MUTUAL_AUTH | ClientRequestFlags::INTEGRITY,
             )
             .with_target_data_representation(DataRepresentation::Native)
             .with_target_name(target)
