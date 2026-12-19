@@ -65,6 +65,8 @@ impl Client {
     pub async fn query_prepared(&mut self, statement: &Statement, params: &[&dyn ToSql]) -> Result<QueryStream<'_>> {
         let values: Vec<SqlValue> = params.iter().map(|p| p.to_sql()).collect();
         let declarations = declarations(&values);
+        // The handle of the previous run comes after its rows: read it before deciding to prepare again.
+        self.finish_response().await?;
 
         let mut calls = Vec::with_capacity(2);
         let prepared = self.prepared_handle(statement.id).cloned();

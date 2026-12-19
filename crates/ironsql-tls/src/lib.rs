@@ -4,6 +4,8 @@
 compile_error!("enable the `rustls` or the `native-tls` feature");
 
 mod framed;
+#[cfg(feature = "server")]
+pub mod server;
 
 use std::io;
 

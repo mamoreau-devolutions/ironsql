@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 
 use bitflags::bitflags;
-use ironsql_core::{Encode, EncodeResult, WriteBuf};
+use ironsql_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::headers::AllHeaders;
-use crate::string::{write_b_varchar, write_us_varchar};
+use crate::string::{read_b_varchar, read_utf16, write_b_varchar, write_us_varchar};
 use crate::tvp::TableValuedParameter;
-use crate::types::{SqlValue, TypeInfo, encode_value, param_type_info};
+use crate::types::{DataType, SqlValue, TypeInfo, decode_value_no_textptr, encode_value, param_type_info};
 
 /// Well-known system stored procedures that can be called by identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,50 @@ pub enum ProcId {
     SpPrepExec = 13,
     SpPrepExecRpc = 14,
     SpUnprepare = 15,
+}
+
+impl ProcId {
+    pub fn from_u16(value: u16) -> Option<Self> {
+        Some(match value {
+            1 => Self::SpCursor,
+            2 => Self::SpCursorOpen,
+            3 => Self::SpCursorPrepare,
+            4 => Self::SpCursorExecute,
+            5 => Self::SpCursorPrepExec,
+            6 => Self::SpCursorUnprepare,
+            7 => Self::SpCursorFetch,
+            8 => Self::SpCursorOption,
+            9 => Self::SpCursorClose,
+            10 => Self::SpExecuteSql,
+            11 => Self::SpPrepare,
+            12 => Self::SpExecute,
+            13 => Self::SpPrepExec,
+            14 => Self::SpPrepExecRpc,
+            15 => Self::SpUnprepare,
+            _ => return None,
+        })
+    }
+
+    /// The procedure name, such as `sp_executesql`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SpCursor => "sp_cursor",
+            Self::SpCursorOpen => "sp_cursoropen",
+            Self::SpCursorPrepare => "sp_cursorprepare",
+            Self::SpCursorExecute => "sp_cursorexecute",
+            Self::SpCursorPrepExec => "sp_cursorprepexec",
+            Self::SpCursorUnprepare => "sp_cursorunprepare",
+            Self::SpCursorFetch => "sp_cursorfetch",
+            Self::SpCursorOption => "sp_cursoroption",
+            Self::SpCursorClose => "sp_cursorclose",
+            Self::SpExecuteSql => "sp_executesql",
+            Self::SpPrepare => "sp_prepare",
+            Self::SpExecute => "sp_execute",
+            Self::SpPrepExec => "sp_prepexec",
+            Self::SpPrepExecRpc => "sp_prepexecrpc",
+            Self::SpUnprepare => "sp_unprepare",
+        }
+    }
 }
 
 /// The procedure called by an RPC.
@@ -70,6 +114,14 @@ pub enum ParamValue {
 }
 
 impl ParamValue {
+    /// The value, if it is not a table-valued parameter.
+    pub fn value(&self) -> Option<&SqlValue> {
+        match self {
+            Self::Value(value) | Self::Typed { value, .. } => Some(value),
+            Self::Table(_) => None,
+        }
+    }
+
     /// The TYPE_INFO used on the wire (`None` for table-valued parameters).
     pub fn type_info(&self) -> Option<TypeInfo> {
         match self {
@@ -175,9 +227,51 @@ impl Encode for RpcRequest<'_> {
     }
 }
 
+impl<'de> Decode<'de> for RpcRequest<'static> {
+    fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
+        let headers = AllHeaders::decode(src)?;
+        let mut calls = Vec::new();
+        loop {
+            let name_len = src.read_u16()?;
+            let proc =
+                if name_len == 0xFFFF {
+                    let id = src.read_u16()?;
+                    RpcProc::Id(ProcId::from_u16(id).ok_or_else(|| {
+                        DecodeError::invalid_field(NAME, "ProcID", format!("unknown procedure id {id}"))
+                    })?)
+                } else {
+                    RpcProc::Name(Cow::Owned(read_utf16(src, usize::from(name_len))?))
+                };
+            let options = RpcOptions::from_bits_retain(src.read_u16()?);
+            let mut params = Vec::new();
+            while !src.is_empty() && src.peek_u8()? != BATCH_FLAG {
+                let name = read_b_varchar(src)?;
+                let status = ParamStatus::from_bits_retain(src.read_u8()?);
+                if status.contains(ParamStatus::ENCRYPTED) {
+                    return Err(DecodeError::unsupported(NAME, "encrypted parameters"));
+                }
+                let value = if src.peek_u8()? == DataType::Tvp as u8 {
+                    ParamValue::Table(TableValuedParameter::decode(src)?)
+                } else {
+                    let type_info = TypeInfo::decode(src)?;
+                    let value = decode_value_no_textptr(src, &type_info)?;
+                    ParamValue::Typed { type_info, value }
+                };
+                params.push(RpcParam { name, status, value });
+            }
+            calls.push(RpcCall { proc, options, params });
+            if src.is_empty() {
+                break;
+            }
+            src.advance(1)?; // BatchFlag
+        }
+        Ok(Self { headers, calls })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use ironsql_core::encode_vec;
+    use ironsql_core::{decode_exact, encode_vec};
 
     use super::*;
 
@@ -199,5 +293,51 @@ mod tests {
             &bytes[bytes.len() - 15..],
             &[3, b'@', 0, b'p', 0, b'1', 0, 0, 0x26, 4, 4, 5, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn decode_batched_calls() {
+        let mut first = RpcCall::new(RpcProc::Id(ProcId::SpExecuteSql));
+        first.params.push(RpcParam::new("", "select @p1"));
+        first.params.push(RpcParam::new("", "@p1 int"));
+        first
+            .params
+            .push(RpcParam::output("@p1", ParamValue::Value(SqlValue::Int(5))));
+        let mut second = RpcCall::new(RpcProc::Name(Cow::Borrowed("dbo.proc")));
+        second.options = RpcOptions::WITH_RECOMPILE;
+        second.params.push(RpcParam::new("@x", SqlValue::Null));
+        let mut tvp = TableValuedParameter::new(
+            "dbo.Ids",
+            vec![crate::tvp::TvpColumn {
+                type_info: param_type_info(&SqlValue::Int(0)),
+                nullable: true,
+                default: false,
+            }],
+        );
+        tvp.rows = vec![vec![SqlValue::Int(1)], vec![SqlValue::Null]];
+        second.params.push(RpcParam {
+            name: "@ids".to_owned(),
+            status: ParamStatus::empty(),
+            value: ParamValue::Table(tvp.clone()),
+        });
+        let request = RpcRequest {
+            headers: AllHeaders::with_transaction(9),
+            calls: vec![first, second],
+        };
+        let decoded = decode_exact::<RpcRequest<'static>>(&encode_vec(&request).unwrap()).unwrap();
+
+        assert_eq!(decoded.headers, request.headers);
+        assert_eq!(decoded.calls.len(), 2);
+        assert_eq!(decoded.calls[0].proc, RpcProc::Id(ProcId::SpExecuteSql));
+        let values = decoded.calls[0]
+            .params
+            .iter()
+            .map(|p| p.value.value().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(values[2], Some(SqlValue::Int(5)));
+        assert_eq!(decoded.calls[0].params[2].status, ParamStatus::BY_REF);
+        assert_eq!(decoded.calls[1].proc, RpcProc::Name(Cow::Borrowed("dbo.proc")));
+        assert_eq!(decoded.calls[1].options, RpcOptions::WITH_RECOMPILE);
+        assert_eq!(decoded.calls[1].params[1].value, ParamValue::Table(tvp));
     }
 }

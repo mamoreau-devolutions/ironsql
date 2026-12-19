@@ -32,6 +32,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
 - **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**
   (column selection, identity values, `TABLOCK`, `KEEP_NULLS`, `CHECK_CONSTRAINTS`, `FIRE_TRIGGERS`, `ORDER`),
   **cancellation** (attention) and command timeouts, connection reset
+- **Test server**: [`ironsql-server`](crates/ironsql-server) answers TDS clients with a handler instead of a
+  database, so the client is tested without SQL Server, including faults (delays, dropped connections, routing)
 
 ## Crates
 
@@ -44,7 +46,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
 | [`ironsql-tokio`](crates/ironsql-tokio) | Asynchronous client |
 | [`ironsql`](crates/ironsql) | Meta crate re-exporting the above |
 | [`ironsql-cli`](crates/ironsql-cli) | Command-line client |
-| [`ironsql-testsuite`](crates/ironsql-testsuite) | Integration tests against SQL Server containers |
+| [`ironsql-server`](crates/ironsql-server) | Minimal TDS server (sans-I/O acceptor, Tokio server and a handler trait), for tests |
+| [`ironsql-testsuite`](crates/ironsql-testsuite) | Self-tests against `ironsql-server`, integration tests against SQL Server |
 | [`ironsql-fuzzing`](crates/ironsql-fuzzing) | Fuzzing oracles, run by the [`fuzz`](fuzz) targets and a stable smoke test |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
@@ -107,7 +110,10 @@ cargo run -p ironsql-cli -- "Server=tcp:localhost,1433;User Id=sa;Password=...;T
 
 ## Testing
 
-Unit tests run with `cargo test --workspace`. Integration tests run against SQL Server in Docker:
+Unit tests and the self-tests, which run the client against the in-process `ironsql-server` (encryption
+modes and certificate validation, logins, data types, packet sizes, cancellation, transactions, prepared
+statements, bulk insert, pooling, routing, federated authentication), run with `cargo test --workspace`.
+Integration tests run against SQL Server in Docker:
 
 ```sh
 ./testsuite/gen-cert.sh

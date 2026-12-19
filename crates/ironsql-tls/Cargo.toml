@@ -18,6 +18,8 @@ doctest = false
 default = ["rustls"]
 rustls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
 native-tls = ["dep:tokio-native-tls", "dep:native-tls"]
+# Server side of the handshake (rustls), used by ironsql-server.
+server = ["rustls"]
 
 [dependencies]
 ironsql-pdu = { workspace = true }

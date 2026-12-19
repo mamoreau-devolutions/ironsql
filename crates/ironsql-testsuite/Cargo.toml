@@ -1,7 +1,7 @@
 [package]
 name = "ironsql-testsuite"
 version = "0.0.0"
-description = "Integration tests for ironsql against a real SQL Server"
+description = "Self-tests and integration tests for ironsql"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -14,6 +14,9 @@ test = false
 
 [dev-dependencies]
 ironsql-tokio = { workspace = true, features = ["rustls"] }
+ironsql-server = { workspace = true }
+# Same version as sspi, which already brings it in: test certificates.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
 tracing-subscriber.workspace = true
 

@@ -1,0 +1,28 @@
+[package]
+name = "ironsql-server"
+version = "0.1.0"
+readme = "README.md"
+description = "Minimal MS-TDS (SQL Server) server: sans-I/O login acceptor, response encoder and a Tokio server for testing clients"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsql-core = { workspace = true }
+ironsql-pdu = { workspace = true } # public
+ironsql-tls = { workspace = true, features = ["server"] } # public
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+
+[lints]
+workspace = true

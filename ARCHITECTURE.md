@@ -7,6 +7,8 @@ the runtime-specific code is a thin driver.
 ironsql-cli ──► ironsql (meta) ──► ironsql-tokio ──► ironsql-connector ──► ironsql-pdu ──► ironsql-core
                                         │                    │
                                         └──► ironsql-tls     └──► sspi-rs
+
+ironsql-server ──► ironsql-tls (server feature), ironsql-pdu       (tests: ironsql-testsuite)
 ```
 
 ## ironsql-core
@@ -72,8 +74,9 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   cancel safe (needed for command timeouts).
 - `Client` reads responses incrementally: tokens are decoded from a buffer that grows packet by packet (at
   least doubling before a retry), so large rows and result sets stream without quadratic re-decoding.
-- A response that is not read to its end is drained before the next request. Cancellation sends an
-  ATTENTION packet and reads until the DONE token with the `ATTN` flag.
+- A response that is not read to its end is drained before the next request; with a command timeout, a drain
+  that takes longer is cancelled. Cancellation sends an ATTENTION packet and reads until the DONE token with
+  the `ATTN` flag. Prepared statements drain first, since the handle of a `sp_prepexec` follows its rows.
 - `ENVCHANGE` tokens keep the transaction descriptor (sent in `ALL_HEADERS`), database and packet size current.
 - `QueryStream`, `Row` with `FromSql`, `ToSql` parameters, `BulkInsert` with `BulkOptions`, SQL Browser lookup.
 - Prepared statements: `Client::prepare` only assigns an id. The first run on a connection is a `sp_prepexec`
@@ -96,6 +99,24 @@ is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final serve
   A response left unread is cancelled with an attention. `Client` marks itself broken on I/O, framing or
   decoding errors, and when a request is abandoned halfway through its write (the future dropped), so the pool
   drops it.
+
+## ironsql-server
+
+A minimal server, to test clients without SQL Server. It does not run SQL: a `Handler` answers.
+
+- `ServerAcceptor` is the server side of the connection sequence, sans I/O like `Connector`: `step` returns
+  what to do next (receive, send, TLS handshake, drop TLS after a login-only exchange, ask the handler to
+  authenticate, close), `decide` takes the handler's login decision (accept, reject, route, SSPI round).
+- `ResponseWriter` turns `Reply` values into tokens. It sets the DONE flags clients rely on: `MORE` on every
+  DONE but the last, `ERROR` after an error, DONEINPROC inside RPCs closed by a DONEPROC, `ATTN` for an
+  attention acknowledgment. The last DONE stays buffered so that its `MORE` flag can be cleared.
+- `Server` (Tokio) peeks the first byte of a connection to tell TDS 8.0 (TLS ClientHello, 0x16) from PRELOGIN.
+  After login a reader task feeds requests to the connection task, which runs the handler in a `select!`
+  against the next message, so an attention cancels a running handler or a `Reply::Delay`. The server keeps
+  the session state that makes requests valid or not: transaction descriptors (error 3989), transaction
+  manager requests, `RESETCONNECTION`, and prepared statement handles behind `sp_prepexec`/`sp_execute`.
+- TLS: `ironsql-tls`'s `server` feature (rustls only) accepts TLS 1.2 inside PRELOGIN, or TLS 1.3/1.2 with
+  ALPN `tds/8.0` for strict encryption, and can drop TLS after a login-only handshake.
 
 ## Fuzzing
 

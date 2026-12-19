@@ -265,7 +265,7 @@ impl Client {
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryStream<'_>> {
         let payload = encode_vec(&SqlBatch {
             headers: self.headers(),
-            sql,
+            sql: sql.into(),
         })?;
         self.send_request(PacketType::SqlBatch, &payload).await?;
         Ok(QueryStream::new(self))
@@ -446,12 +446,25 @@ impl Client {
     }
 
     /// Reads and discards the rest of the current response.
+    /// Reads the rest of an unfinished response (one whose stream was dropped). Past the command timeout, the
+    /// response is cancelled instead.
     pub(crate) async fn finish_response(&mut self) -> Result<()> {
         if self.attention_pending {
             return self.wait_attention_ack().await;
         }
-        while self.next_token().await?.is_some() {}
-        Ok(())
+        let Some(timeout) = self.command_timeout.filter(|_| self.reader.active) else {
+            while self.next_token().await?.is_some() {}
+            return Ok(());
+        };
+        let drained = tokio::time::timeout(timeout, async {
+            while self.next_token().await?.is_some() {}
+            Ok::<_, Error>(())
+        })
+        .await;
+        match drained {
+            Ok(result) => result,
+            Err(_) => self.cancel().await,
+        }
     }
 
     /// Sends an attention signal and waits for the server to acknowledge it.

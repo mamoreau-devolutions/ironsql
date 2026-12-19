@@ -9,11 +9,11 @@ mod other;
 
 use std::sync::Arc;
 
-pub use colmetadata::{ColumnFlags, ColumnMetadata, ReturnValue, ReturnValueStatus};
+pub use colmetadata::{ColumnFlags, ColumnMetadata, ReturnValue, ReturnValueStatus, encode_colmetadata, encode_row};
 pub use done::{Done, DoneStatus};
 pub use envchange::{EnvChange, RoutingInfo};
 pub use ironsql_core::{DecodeError, DecodeResult, ReadCursor};
-pub use login::{FeatureAck, FedAuthInfo, LoginAck};
+pub use login::{FeatureAck, FedAuthInfo, LoginAck, encode_feature_ext_ack};
 pub use message::ServerMessage;
 pub use other::{
     ColInfo, ColumnSensitivity, DataClassification, SensitivityLabel, SensitivityProperty, SessionState,
@@ -206,5 +206,160 @@ impl TokenDecoder {
             }
         }
         Ok(values)
+    }
+}
+
+/// Writes a RETURNSTATUS token.
+pub fn encode_return_status(dst: &mut ironsql_core::WriteBuf, status: i32) {
+    dst.write_u8(token_type::RETURNSTATUS);
+    dst.write_i32(status);
+}
+
+/// Writes an SSPI token.
+pub fn encode_sspi(dst: &mut ironsql_core::WriteBuf, token: &[u8]) -> ironsql_core::EncodeResult<()> {
+    dst.write_u8(token_type::SSPI);
+    crate::string::write_us_varbyte(dst, token, "SSPI")
+}
+
+#[cfg(test)]
+mod tests {
+    use ironsql_core::WriteBuf;
+
+    use super::*;
+    use crate::types::{Collation, DataType, TypeInfo, TypeLength, param_type_info};
+
+    fn decode_all(bytes: &[u8]) -> Vec<Token> {
+        let mut decoder = TokenDecoder::new(TdsVersion::V7_4);
+        let mut cursor = ReadCursor::new(bytes);
+        let mut tokens = Vec::new();
+        while !cursor.is_empty() {
+            tokens.push(decoder.decode(&mut cursor).unwrap());
+        }
+        tokens
+    }
+
+    #[test]
+    fn encoders_round_trip() {
+        let mut dst = WriteBuf::new();
+        let login_ack = LoginAck {
+            interface: 1,
+            tds_version: TdsVersion::V7_4,
+            prog_name: "ironsql".to_owned(),
+            major: 16,
+            minor: 0,
+            build: 1000,
+        };
+        login_ack.encode(&mut dst).unwrap();
+        let env_changes = vec![
+            EnvChange::Database {
+                old: "master".to_owned(),
+                new: "tempdb".to_owned(),
+            },
+            EnvChange::PacketSize { old: 4096, new: 8000 },
+            EnvChange::SqlCollation {
+                old: None,
+                new: Some(Collation::default()),
+            },
+            EnvChange::BeginTransaction(7),
+            EnvChange::CommitTransaction(7),
+            EnvChange::RollbackTransaction(8),
+            EnvChange::ResetConnectionAck,
+            EnvChange::PromoteTransaction(vec![1, 2, 3]),
+            EnvChange::Routing(RoutingInfo {
+                host: "replica".to_owned(),
+                port: 1444,
+                database: None,
+            }),
+            EnvChange::Routing(RoutingInfo {
+                host: "replica".to_owned(),
+                port: 1444,
+                database: Some("db".to_owned()),
+            }),
+        ];
+        for change in &env_changes {
+            change.encode(&mut dst).unwrap();
+        }
+        let features = vec![FeatureAck {
+            id: 0x0A,
+            data: vec![1],
+        }];
+        encode_feature_ext_ack(&mut dst, &features).unwrap();
+        let fed_auth = FedAuthInfo {
+            sts_url: Some("https://login.example.com/tenant".to_owned()),
+            spn: Some("https://database.example.com/".to_owned()),
+        };
+        fed_auth.encode(&mut dst).unwrap();
+        let message = ServerMessage {
+            number: 208,
+            state: 1,
+            class: 16,
+            message: "Invalid object name 'x'.".to_owned(),
+            server: "srv".to_owned(),
+            procedure: String::new(),
+            line: 3,
+        };
+        message.encode(&mut dst, false).unwrap();
+        message.encode(&mut dst, true).unwrap();
+
+        let columns = vec![
+            ColumnMetadata::new("id", param_type_info(&SqlValue::Int(0))),
+            ColumnMetadata::new("name", param_type_info(&SqlValue::String("x".to_owned()))),
+            ColumnMetadata::new(
+                "blob",
+                TypeInfo::new(DataType::Image, TypeLength::Long(i32::MAX.cast_unsigned())),
+            ),
+        ];
+        encode_colmetadata(&mut dst, &columns).unwrap();
+        let rows = [
+            vec![
+                SqlValue::Int(1),
+                SqlValue::String("a".to_owned()),
+                SqlValue::Binary(vec![1, 2]),
+            ],
+            vec![SqlValue::Null, SqlValue::String("b".to_owned()), SqlValue::Null],
+        ];
+        encode_row(&mut dst, &columns, &rows[0], false).unwrap();
+        encode_row(&mut dst, &columns, &rows[1], true).unwrap();
+        encode_row(&mut dst, &columns, &rows[1], false).unwrap();
+        Done {
+            status: DoneStatus::COUNT | DoneStatus::MORE,
+            cur_cmd: 0xC1,
+            row_count: 3,
+        }
+        .encode_as(&mut dst, token_type::DONEINPROC);
+        encode_return_status(&mut dst, -6);
+        let return_value = ReturnValue {
+            ordinal: 1,
+            name: "@out".to_owned(),
+            status: ReturnValueStatus::OutputParameter,
+            user_type: 0,
+            flags: ColumnFlags::NULLABLE,
+            type_info: param_type_info(&SqlValue::BigInt(0)),
+            value: SqlValue::BigInt(-5),
+        };
+        return_value.encode(&mut dst).unwrap();
+        encode_sspi(&mut dst, &[9, 8, 7]).unwrap();
+        Done::default().encode_as(&mut dst, token_type::DONEPROC);
+
+        let mut expected = vec![Token::LoginAck(login_ack)];
+        expected.extend(env_changes.into_iter().map(Token::EnvChange));
+        expected.push(Token::FeatureExtAck(features));
+        expected.push(Token::FedAuthInfo(fed_auth));
+        expected.push(Token::Error(message.clone()));
+        expected.push(Token::Info(message));
+        expected.push(Token::ColMetaData(Arc::from(columns)));
+        expected.push(Token::Row(rows[0].clone()));
+        expected.push(Token::Row(rows[1].clone()));
+        expected.push(Token::Row(rows[1].clone()));
+        expected.push(Token::DoneInProc(Done {
+            status: DoneStatus::COUNT | DoneStatus::MORE,
+            cur_cmd: 0xC1,
+            row_count: 3,
+        }));
+        expected.push(Token::ReturnStatus(-6));
+        expected.push(Token::ReturnValue(Box::new(return_value)));
+        expected.push(Token::Sspi(vec![9, 8, 7]));
+        expected.push(Token::DoneProc(Done::default()));
+        assert_eq!(decode_all(dst.as_slice()), expected);
     }
 }

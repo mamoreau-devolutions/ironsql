@@ -2,9 +2,11 @@
 
 use core::fmt;
 
-use ironsql_core::{DecodeResult, ReadCursor};
+use ironsql_core::{DecodeResult, EncodeResult, ReadCursor, WriteBuf};
 
-use crate::string::{read_b_varchar, read_us_varchar};
+use crate::string::{read_b_varchar, read_us_varchar, write_b_varchar, write_us_varchar};
+use crate::token::login::patch_len_u16;
+use crate::token::token_type;
 
 /// An error or informational message sent by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,21 @@ impl ServerMessage {
     }
 
     /// `true` when the message is an error severe enough to terminate the connection.
+    /// Writes the message as an ERROR token, or an INFO token when `info` is set (TDS 7.2 and later layout).
+    pub fn encode(&self, dst: &mut WriteBuf, info: bool) -> EncodeResult<()> {
+        dst.write_u8(if info { token_type::INFO } else { token_type::ERROR });
+        let start = dst.len();
+        dst.write_u16(0);
+        dst.write_i32(self.number);
+        dst.write_u8(self.state);
+        dst.write_u8(self.class);
+        write_us_varchar(dst, &self.message, "ERROR")?;
+        write_b_varchar(dst, &self.server, "ERROR")?;
+        write_b_varchar(dst, &self.procedure, "ERROR")?;
+        dst.write_u32(self.line);
+        patch_len_u16(dst, start, "ERROR")
+    }
+
     pub fn is_fatal(&self) -> bool {
         self.class >= 20
     }

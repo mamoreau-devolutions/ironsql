@@ -904,10 +904,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironsql-server"
+version = "0.1.0"
+dependencies = [
+ "ironsql-core",
+ "ironsql-pdu",
+ "ironsql-tls",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironsql-testsuite"
 version = "0.0.0"
 dependencies = [
+ "ironsql-server",
  "ironsql-tokio",
+ "picky",
  "tokio",
  "tracing-subscriber",
 ]

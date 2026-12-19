@@ -1,6 +1,11 @@
 # ironsql-testsuite
 
-Integration tests against a real SQL Server. They are skipped unless `IRONSQL_TEST_SERVER` is set.
+- `tests/self_test.rs`: the client against the in-process [`ironsql-server`](../ironsql-server), always run.
+  Each test gives the server a handler that answers its queries, and checks what the server received
+  (parameters, transaction descriptors, prepared handles, bulk rows, login fields). Certificates are generated
+  with picky for each run.
+- `tests/main.rs`: integration tests against a real SQL Server. They are skipped unless `IRONSQL_TEST_SERVER`
+  is set.
 
 ```sh
 ./testsuite/gen-cert.sh

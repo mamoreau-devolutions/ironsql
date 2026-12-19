@@ -48,7 +48,12 @@ impl Done {
 
     /// Encodes a DONE token (used by bulk load, which ends with a DONE).
     pub fn encode(&self, dst: &mut WriteBuf) {
-        dst.write_u8(super::token_type::DONE);
+        self.encode_as(dst, super::token_type::DONE);
+    }
+
+    /// Writes the token as DONE, DONEPROC or DONEINPROC.
+    pub fn encode_as(&self, dst: &mut WriteBuf, token_type: u8) {
+        dst.write_u8(token_type);
         dst.write_u16(self.status.bits());
         dst.write_u16(self.cur_cmd);
         dst.write_u64(self.row_count);

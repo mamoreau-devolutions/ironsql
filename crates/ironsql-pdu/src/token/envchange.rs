@@ -1,8 +1,13 @@
 //! ENVCHANGE ([MS-TDS] 2.2.7.9).
 
-use ironsql_core::{DecodeResult, ReadCursor};
+use ironsql_core::{DecodeResult, EncodeResult, ReadCursor, WriteBuf};
 
-use crate::string::{read_b_varbyte, read_b_varchar, read_l_varbyte, read_us_varchar};
+use crate::string::{
+    read_b_varbyte, read_b_varchar, read_l_varbyte, read_us_varchar, write_b_varbyte, write_b_varchar, write_l_varbyte,
+    write_us_varchar,
+};
+use crate::token::login::patch_len_u16;
+use crate::token::token_type;
 use crate::types::Collation;
 
 /// Routing target sent by the server in a login response.
@@ -82,7 +87,76 @@ fn decode_routing(src: &mut ReadCursor<'_>, enhanced: bool) -> DecodeResult<Rout
     Ok(RoutingInfo { host, port, database })
 }
 
+const NAME: &str = "ENVCHANGE";
+
 impl EnvChange {
+    /// Writes the ENVCHANGE token.
+    pub fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        dst.write_u8(token_type::ENVCHANGE);
+        let start = dst.len();
+        dst.write_u16(0);
+        let strings = |dst: &mut WriteBuf, ty: u8, old: &str, new: &str| -> EncodeResult<()> {
+            dst.write_u8(ty);
+            write_b_varchar(dst, new, NAME)?;
+            write_b_varchar(dst, old, NAME)
+        };
+        let bytes = |dst: &mut WriteBuf, ty: u8, old: &[u8], new: &[u8]| -> EncodeResult<()> {
+            dst.write_u8(ty);
+            write_b_varbyte(dst, new, NAME)?;
+            write_b_varbyte(dst, old, NAME)
+        };
+        match self {
+            Self::Database { old, new } => strings(dst, 1, old, new)?,
+            Self::Language { old, new } => strings(dst, 2, old, new)?,
+            Self::CharacterSet { old, new } => strings(dst, 3, old, new)?,
+            Self::PacketSize { old, new } => strings(dst, 4, &old.to_string(), &new.to_string())?,
+            Self::UnicodeSortLocale(value) => strings(dst, 5, "", value)?,
+            Self::UnicodeSortFlags(value) => strings(dst, 6, "", value)?,
+            Self::SqlCollation { old, new } => bytes(
+                dst,
+                7,
+                &old.map(Collation::to_bytes).unwrap_or_default()[..usize::from(old.is_some()) * 5],
+                &new.map(Collation::to_bytes).unwrap_or_default()[..usize::from(new.is_some()) * 5],
+            )?,
+            Self::BeginTransaction(new) => bytes(dst, 8, &[], &new.to_le_bytes())?,
+            Self::CommitTransaction(old) => bytes(dst, 9, &old.to_le_bytes(), &[])?,
+            Self::RollbackTransaction(old) => bytes(dst, 10, &old.to_le_bytes(), &[])?,
+            Self::EnlistDtcTransaction(old) => bytes(dst, 11, &old.to_le_bytes(), &[])?,
+            Self::DefectTransaction(new) => bytes(dst, 12, &[], &new.to_le_bytes())?,
+            Self::DatabaseMirroringPartner(partner) => strings(dst, 13, "", partner)?,
+            Self::PromoteTransaction(token) => {
+                // LENGTH covers only the type; the L_VARBYTE value and an empty old value follow.
+                dst.patch_u16(start, 1);
+                dst.write_u8(15);
+                write_l_varbyte(dst, token, NAME)?;
+                dst.write_u8(0);
+                return Ok(());
+            }
+            Self::TransactionManagerAddress(address) => bytes(dst, 16, &[], address)?,
+            Self::TransactionEnded(old) => bytes(dst, 17, &old.to_le_bytes(), &[])?,
+            Self::ResetConnectionAck => bytes(dst, 18, &[], &[])?,
+            Self::UserInstance(name) => strings(dst, 19, "", name)?,
+            Self::Routing(routing) => {
+                dst.write_u8(if routing.database.is_some() { 21 } else { 20 });
+                let value_start = dst.len();
+                dst.write_u16(0);
+                dst.write_u8(0); // Protocol: TCP
+                dst.write_u16(routing.port);
+                write_us_varchar(dst, &routing.host, NAME)?;
+                if let Some(database) = &routing.database {
+                    write_us_varchar(dst, database, NAME)?;
+                }
+                patch_len_u16(dst, value_start, NAME)?;
+                dst.write_u16(0); // OldValue
+            }
+            Self::Unknown { ty, data } => {
+                dst.write_u8(*ty);
+                dst.write_slice(data);
+            }
+        }
+        patch_len_u16(dst, start, NAME)
+    }
+
     pub(crate) fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         let len = usize::from(src.read_u16()?);
         let ty = src.peek_u8()?;

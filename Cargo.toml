@@ -19,6 +19,7 @@ ironsql-pdu = { path = "crates/ironsql-pdu", version = "0.1.0" }
 ironsql-connector = { path = "crates/ironsql-connector", version = "0.1.0" }
 ironsql-tls = { path = "crates/ironsql-tls", version = "0.1.0", default-features = false }
 ironsql-tokio = { path = "crates/ironsql-tokio", version = "0.1.0", default-features = false }
+ironsql-server = { path = "crates/ironsql-server", version = "0.1.0" }
 ironsql = { path = "crates/ironsql", version = "0.1.0", default-features = false }
 
 expect-test = "1"

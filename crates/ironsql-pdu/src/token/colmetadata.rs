@@ -1,10 +1,11 @@
 //! COLMETADATA ([MS-TDS] 2.2.7.4) and RETURNVALUE ([MS-TDS] 2.2.7.19).
 
 use bitflags::bitflags;
-use ironsql_core::{DecodeError, DecodeResult, ReadCursor};
+use ironsql_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
-use crate::string::{read_b_varchar, read_us_varchar};
-use crate::types::{SqlValue, TypeInfo, decode_value_no_textptr};
+use crate::string::{read_b_varchar, read_us_varchar, write_b_varchar, write_us_varchar};
+use crate::token::token_type;
+use crate::types::{SqlValue, TypeInfo, decode_value_no_textptr, encode_value};
 
 bitflags! {
     /// Column `Flags` (least significant bit first).
@@ -40,6 +41,77 @@ impl ColumnMetadata {
     pub fn is_nullable(&self) -> bool {
         self.flags.contains(ColumnFlags::NULLABLE)
     }
+}
+
+impl ColumnMetadata {
+    /// A nullable column.
+    pub fn new(name: impl Into<String>, type_info: TypeInfo) -> Self {
+        Self {
+            name: name.into(),
+            user_type: 0,
+            flags: ColumnFlags::NULLABLE,
+            table_name: type_info.ty.is_text_ptr_type().then(Vec::new),
+            type_info,
+        }
+    }
+}
+
+/// Writes a COLMETADATA token (TDS 7.2 and later layout).
+pub fn encode_colmetadata(dst: &mut WriteBuf, columns: &[ColumnMetadata]) -> EncodeResult<()> {
+    dst.write_u8(token_type::COLMETADATA);
+    if columns.is_empty() {
+        dst.write_u16(0xFFFF);
+        return Ok(());
+    }
+    dst.write_u16(
+        u16::try_from(columns.len())
+            .ok()
+            .filter(|&n| n < 0xFFFF)
+            .ok_or_else(|| EncodeError::invalid_field("COLMETADATA", "Count", "too many columns"))?,
+    );
+    for column in columns {
+        dst.write_u32(column.user_type);
+        dst.write_u16(column.flags.bits());
+        column.type_info.encode(dst)?;
+        if column.type_info.ty.is_text_ptr_type() {
+            let parts = column.table_name.as_deref().unwrap_or_default();
+            dst.write_u8(u8::try_from(parts.len()).unwrap_or(u8::MAX));
+            for part in parts {
+                write_us_varchar(dst, part, "COLMETADATA")?;
+            }
+        }
+        write_b_varchar(dst, &column.name, "COLMETADATA")?;
+    }
+    Ok(())
+}
+
+/// Writes a ROW token, or an NBCROW token (null bitmap, then the non-null values) when `nbc` is set.
+pub fn encode_row(dst: &mut WriteBuf, columns: &[ColumnMetadata], values: &[SqlValue], nbc: bool) -> EncodeResult<()> {
+    if values.len() != columns.len() {
+        return Err(EncodeError::invalid_field(
+            "ROW",
+            "ColumnData",
+            format!("{} values for {} columns", values.len(), columns.len()),
+        ));
+    }
+    if nbc {
+        dst.write_u8(token_type::NBCROW);
+        let mut bitmap = vec![0u8; columns.len().div_ceil(8)];
+        for (i, value) in values.iter().enumerate() {
+            if value.is_null() {
+                bitmap[i / 8] |= 1 << (i % 8);
+            }
+        }
+        dst.write_slice(&bitmap);
+    } else {
+        dst.write_u8(token_type::ROW);
+    }
+    for (column, value) in columns.iter().zip(values) {
+        if !(nbc && value.is_null()) {
+            encode_value(dst, &column.type_info, value, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// Decodes the body of a COLMETADATA token. Returns `None` for `NoMetaData`.
@@ -108,6 +180,22 @@ pub struct ReturnValue {
 }
 
 impl ReturnValue {
+    /// Writes the RETURNVALUE token.
+    pub fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        dst.write_u8(token_type::RETURNVALUE);
+        dst.write_u16(self.ordinal);
+        write_b_varchar(dst, &self.name, "RETURNVALUE")?;
+        dst.write_u8(match self.status {
+            ReturnValueStatus::OutputParameter => 0x01,
+            ReturnValueStatus::UdfReturnValue => 0x02,
+            ReturnValueStatus::Other(other) => other,
+        });
+        dst.write_u32(self.user_type);
+        dst.write_u16(self.flags.bits());
+        self.type_info.encode(dst)?;
+        encode_value(dst, &self.type_info, &self.value, false)
+    }
+
     pub(crate) fn decode(src: &mut ReadCursor<'_>, wide: bool) -> DecodeResult<Self> {
         let ordinal = src.read_u16()?;
         let name = read_b_varchar(src)?;
