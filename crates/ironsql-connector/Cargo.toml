@@ -1,0 +1,27 @@
+[package]
+name = "ironsql-connector"
+version = "0.1.0"
+readme = "README.md"
+description = "Sans-I/O state machine for establishing MS-TDS (SQL Server) connections"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsql-core = { workspace = true } # public
+ironsql-pdu = { workspace = true } # public
+sspi = { version = "0.24", default-features = false } # public
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+expect-test.workspace = true
+
+[lints]
+workspace = true

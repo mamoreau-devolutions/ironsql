@@ -1,0 +1,70 @@
+# Architecture
+
+ironsql follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
+the runtime-specific code is a thin driver.
+
+```text
+ironsql-cli ──► ironsql (meta) ──► ironsql-tokio ──► ironsql-connector ──► ironsql-pdu ──► ironsql-core
+                                        │                    │
+                                        └──► ironsql-tls     └──► sspi-rs
+```
+
+## ironsql-core
+
+`ReadCursor` / `WriteBuf` and the `Encode` / `Decode` traits. Decoding reports `NotEnoughBytes` errors that
+callers use to read more data and retry (`DecodeError::is_incomplete`).
+
+## ironsql-pdu
+
+Wire formats of [MS-TDS], section 2:
+
+- `packet`: the 8-byte packet header and message splitting
+- `prelogin`, `login7` (including `FeatureExt` and password obfuscation)
+- `sql_batch`, `rpc`, `tm` (transaction manager), `bulk`, `tvp`, `headers` (`ALL_HEADERS`)
+- `token`: a stateful `TokenDecoder` that keeps the current `COLMETADATA` to decode `ROW`/`NBCROW`
+- `types`: `TYPE_INFO`, value codecs (including PLP chunking, `sql_variant`, `vector`), collations mapped to
+  code pages with `encoding_rs`, and the temporal and numeric types
+
+## ironsql-connector
+
+`ClientConnector` is a state machine for the connection sequence ([MS-TDS] 3.2.5). The driver calls
+`step(input)` and carries out the returned `Step`:
+
+| Step | Driver action |
+|---|---|
+| `Send(message)` | write the message (packet type + payload); drop TLS afterwards if `then_disable_tls` |
+| `Receive` | read one whole message and pass its payload to the next `step` |
+| `TlsHandshake { prelogin_wrapped }` | run TLS, then `tls_established(channel_binding)` |
+| `FedAuthTokenRequired(info)` | get an Entra ID token, then `provide_fed_auth_token` |
+| `Connected(result)` | done; reconnect elsewhere if `result.routing` is set |
+
+Encryption negotiation follows the table of [MS-TDS] 2.2.6.5: `Strict` (TDS 8.0, TLS before PRELOGIN),
+`Full`, `LoginOnly` (only LOGIN7 is encrypted) and `None`.
+
+SSPI authentication uses sspi-rs (`Ntlm`, `Kerberos`, `Negotiate`). The first token is carried in LOGIN7,
+continuation tokens in SSPI (0x11) messages. Kerberos may need the KDC: `KdcClient` talks to it with blocking
+`std::net` I/O, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`).
+
+## ironsql-tls
+
+- `PreloginFramed`: during a TDS 7.x handshake, TLS records travel inside PRELOGIN packets. Each TLS flight
+  (everything written before a flush) becomes one PRELOGIN message. After the handshake the adapter is
+  transparent, and for login-only encryption the transport can be taken back out of the TLS stream.
+- The TDS 7.x handshake is limited to TLS 1.2: SQL Server keeps wrapping TLS 1.3 post-handshake messages in
+  PRELOGIN packets. TLS 1.3 is offered with TDS 8.0.
+- rustls (aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel binding hash.
+
+## ironsql-tokio
+
+- `PacketIo` frames messages. Each TDS packet is written separately: SQL Server decrypts TLS records packet by
+  packet, so a TLS record must never span two packets. Packet reads are resumable, which makes token reads
+  cancel safe (needed for command timeouts).
+- `Client` reads responses incrementally: tokens are decoded from a buffer that grows packet by packet (at
+  least doubling before a retry), so large rows and result sets stream without quadratic re-decoding.
+- A response that is not read to its end is drained before the next request. Cancellation sends an
+  ATTENTION packet and reads until the DONE token with the `ATTN` flag.
+- `ENVCHANGE` tokens keep the transaction descriptor (sent in `ALL_HEADERS`), database and packet size current.
+- `QueryStream`, `Row` with `FromSql`, `ToSql` parameters, `BulkInsert`, SQL Browser lookup.
+
+[IronRDP]: https://github.com/Devolutions/IronRDP
+[MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/

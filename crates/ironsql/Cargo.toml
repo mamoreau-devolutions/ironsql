@@ -1,0 +1,30 @@
+[package]
+name = "ironsql"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of MS-TDS: a SQL Server client"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio", "rustls"]
+tokio = ["dep:ironsql-tokio"]
+rustls = ["ironsql-tokio?/rustls"]
+native-tls = ["ironsql-tokio?/native-tls"]
+
+[dependencies]
+ironsql-core = { workspace = true } # public
+ironsql-pdu = { workspace = true } # public
+ironsql-connector = { workspace = true } # public
+ironsql-tokio = { workspace = true, optional = true } # public
+
+[lints]
+workspace = true

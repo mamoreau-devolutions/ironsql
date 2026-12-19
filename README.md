@@ -1,0 +1,106 @@
+# ironsql
+
+A Rust implementation of [MS-TDS], the Tabular Data Stream protocol spoken by Microsoft SQL Server and
+Azure SQL, following the architecture of [IronRDP]: protocol encoding and the connection sequence are
+sans-I/O, and the I/O layer is a thin driver on top.
+
+## Features
+
+- **Connection**: PRELOGIN, LOGIN7 with feature extensions (UTF-8, JSON, vector, data classification,
+  session recovery), routing (Azure SQL gateway, Always On read-only routing), named instances through SQL
+  Server Browser ([MC-SQLR]), ADO.NET-style connection strings
+- **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
+  validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`
+- **TLS backends**: [rustls] with the `aws-lc-rs` provider (default, no `ring`) or `native-tls` (SChannel on Windows)
+- **Authentication**: SQL Server logins, Windows authentication through [sspi-rs] (NTLM, Kerberos,
+  Negotiate, with an optional TLS channel binding), Microsoft Entra ID access tokens and token callbacks
+- **Queries**: SQL batches, parameterized queries (`sp_executesql`), multiple result sets, streaming rows,
+  info/error messages, stored procedures with output parameters and return status, table-valued parameters
+- **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
+  `money`, `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset`, legacy `datetime`, `xml`,
+  `sql_variant`, UDT bytes, `json` and `vector` (SQL Server 2025), collations and code pages
+- **Transactions** (transaction manager requests, savepoints, T-SQL transaction tracking), **bulk insert**,
+  **cancellation** (attention) and command timeouts, connection reset
+
+## Crates
+
+| Crate | Description |
+|---|---|
+| [`ironsql-core`](crates/ironsql-core) | Cursors and `Encode`/`Decode` traits |
+| [`ironsql-pdu`](crates/ironsql-pdu) | TDS messages, tokens and data types |
+| [`ironsql-connector`](crates/ironsql-connector) | Sans-I/O connection state machine, configuration, SSPI |
+| [`ironsql-tls`](crates/ironsql-tls) | PRELOGIN-wrapped TLS (TDS 7.x) and strict TLS (TDS 8.0) for Tokio |
+| [`ironsql-tokio`](crates/ironsql-tokio) | Asynchronous client |
+| [`ironsql`](crates/ironsql) | Meta crate re-exporting the above |
+| [`ironsql-cli`](crates/ironsql-cli) | Command-line client |
+| [`ironsql-testsuite`](crates/ironsql-testsuite) | Integration tests against SQL Server containers |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+
+## Example
+
+```rust,no_run
+use ironsql::tokio::{Client, IsolationLevel};
+
+# async fn example() -> ironsql::tokio::Result<()> {
+let mut client = Client::connect_str(
+    "Server=tcp:db.example.com,1433;Database=app;User Id=app;Password=...;Encrypt=Strict",
+)
+.await?;
+
+// Parameters are @P1, @P2, ...
+let rows = client
+    .query("SELECT id, name FROM users WHERE created > @P1", &[&"2024-01-01"])
+    .await?
+    .into_first_result()
+    .await?;
+for row in &rows {
+    let id: i32 = row.get("id")?;
+    let name: Option<&str> = row.get("name")?;
+    println!("{id}: {name:?}");
+}
+
+client.begin_transaction(IsolationLevel::ReadCommitted).await?;
+client.execute("UPDATE users SET seen = 1 WHERE id = @P1", &[&42i32]).await?;
+client.commit().await?;
+# Ok(())
+# }
+```
+
+Command line:
+
+```sh
+cargo run -p ironsql-cli -- "Server=tcp:localhost,1433;User Id=sa;Password=...;TrustServerCertificate=true" -q "SELECT @@VERSION"
+```
+
+## Testing
+
+Unit tests run with `cargo test --workspace`. Integration tests run against SQL Server in Docker:
+
+```sh
+./testsuite/gen-cert.sh
+docker compose -f testsuite/docker-compose.yml up -d --wait
+IRONSQL_TEST_SERVER=localhost,14330 cargo test -p ironsql-testsuite
+```
+
+SQL Server 2022 Linux containers do not accept TDS 8.0 strict encryption; to test it, use the 2025 image
+(`MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2025-latest`) and set `IRONSQL_TEST_STRICT=1`.
+See [the testsuite README](crates/ironsql-testsuite/README.md).
+
+## Known limitations
+
+- MARS ([MC-SMP]) and Always Encrypted (column encryption) are not implemented.
+- Integrated authentication needs explicit credentials: sspi-rs does not use the logged-on Windows session.
+- Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your
+option.
+
+[MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+[MC-SQLR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/
+[MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/
+[IronRDP]: https://github.com/Devolutions/IronRDP
+[sspi-rs]: https://github.com/Devolutions/sspi-rs
+[rustls]: https://github.com/rustls/rustls

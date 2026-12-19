@@ -1,0 +1,36 @@
+[package]
+name = "ironsql-tls"
+version = "0.1.0"
+readme = "README.md"
+description = "TLS for MS-TDS: PRELOGIN-wrapped handshake (TDS 7.x) and strict encryption (TDS 8.0)"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["rustls"]
+rustls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
+native-tls = ["dep:tokio-native-tls", "dep:native-tls"]
+
+[dependencies]
+ironsql-pdu = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] } # public
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true } # public
+rustls-native-certs = { version = "0.8", optional = true }
+tokio-native-tls = { version = "0.3", optional = true } # public
+native-tls = { version = "0.2", features = ["alpn"], optional = true }
+sha2 = "0.10"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+
+[lints]
+workspace = true

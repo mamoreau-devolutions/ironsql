@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  checks:
+    name: Checks [${{ matrix.os }}]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+
+      - name: Clippy (rustls)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (native-tls)
+        run: cargo clippy -p ironsql-tls -p ironsql-tokio --no-default-features --features native-tls --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace --locked
+
+  no-ring:
+    name: No ring dependency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Check that ring is not built
+        shell: bash
+        run: |
+          if cargo tree --workspace --all-features --target all -e normal,build --prefix none --locked | grep -E '^ring v'; then
+            echo "::error::ring must not be part of the dependency graph"
+            exit 1
+          fi
+
+  integration:
+    name: Integration [SQL Server ${{ matrix.version }}]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "2022"
+            image: mcr.microsoft.com/mssql/server:2022-latest
+            strict: ""
+          - version: "2025"
+            image: mcr.microsoft.com/mssql/server:2025-latest
+            strict: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Start SQL Server
+        env:
+          MSSQL_IMAGE: ${{ matrix.image }}
+        run: |
+          ./testsuite/gen-cert.sh
+          docker compose -f testsuite/docker-compose.yml up -d --wait
+
+      - name: Integration tests
+        env:
+          IRONSQL_TEST_SERVER: localhost,14330
+          IRONSQL_TEST_STRICT: ${{ matrix.strict }}
+        run: cargo test -p ironsql-testsuite --locked -- --nocapture
+
+      - name: Server log
+        if: failure()
+        run: docker compose -f testsuite/docker-compose.yml logs

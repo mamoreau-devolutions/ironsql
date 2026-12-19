@@ -1,0 +1,30 @@
+[package]
+name = "ironsql-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Command-line SQL Server client built on ironsql"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "ironsql"
+path = "src/main.rs"
+
+[features]
+default = ["rustls"]
+rustls = ["ironsql/rustls"]
+native-tls = ["ironsql/native-tls"]
+
+[dependencies]
+ironsql = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

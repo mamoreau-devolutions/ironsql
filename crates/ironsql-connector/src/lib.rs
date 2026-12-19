@@ -1,0 +1,15 @@
+#![doc = include_str!("../README.md")]
+
+pub mod config;
+pub mod connector;
+mod error;
+pub mod sspi_auth;
+
+pub use config::{ApplicationIntent, Config, Credentials, EncryptionMode, Features, SspiCredentials, SspiPackage};
+pub use connector::{ClientConnector, ConnectionResult, NegotiatedEncryption, OutgoingMessage, Step};
+pub use error::{ConnectorError, ConnectorResult};
+pub use ironsql_pdu as pdu;
+pub use sspi;
+
+#[cfg(test)]
+use expect_test as _;

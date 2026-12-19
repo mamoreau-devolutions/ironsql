@@ -1,0 +1,34 @@
+[package]
+name = "ironsql-tokio"
+version = "0.1.0"
+readme = "README.md"
+description = "Asynchronous SQL Server (MS-TDS) client on top of Tokio"
+edition.workspace = true
+rust-version = "1.93"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["rustls"]
+rustls = ["ironsql-tls/rustls"]
+native-tls = ["ironsql-tls/native-tls"]
+
+[dependencies]
+ironsql-core = { workspace = true }
+ironsql-pdu = { workspace = true } # public
+ironsql-connector = { workspace = true } # public
+ironsql-tls = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "fs"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+
+[lints]
+workspace = true

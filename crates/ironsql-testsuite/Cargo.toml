@@ -1,0 +1,21 @@
+[package]
+name = "ironsql-testsuite"
+version = "0.0.0"
+description = "Integration tests for ironsql against a real SQL Server"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dev-dependencies]
+ironsql-tokio = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
